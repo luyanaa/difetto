@@ -7,7 +7,7 @@ import subprocess
 from decimal import Decimal
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from typing import ClassVar, List, Literal, Optional, Set, Tuple
+from typing import Dict, ClassVar, List, Literal, Optional, Set, Tuple
 
 from .scripts.common.patterns import read_patterns_bin
 
@@ -118,6 +118,16 @@ dft_pin_vars = [
         "DFT_BSCAN_EXCLUDE_IO",
         Optional[List[str]],
         "Names of pins to exclude boundary scan registers for. You must explicitly list the test mode and scan pins. You can also specify macro pins in the format '<macro_instance_name>/<macro_pin_name>'",
+    ),
+    Variable(
+        "DFT_MACRO_CUT_LIST",
+        Optional[List[str]],
+        "Instance names of hard macros (SRAM, analog islands) to cut away from the ATPG netlist and treat as a series of inputs and outputs, passed to `sdff_cut -macro`. Macro pin exclusions belong in DFT_BSCAN_EXCLUDE_IO as '<macro_instance_name>/<macro_pin_name>'.",
+    ),
+    Variable(
+        "DFT_MACRO_TEST_PORTS",
+        Optional[Dict[str, Dict[str, str]]],
+        "Descriptive view of each cut macro's test access ports as {instance: {pin: electrical_class}}. Carried for reporting and for macro-bypass wrappers; `sdff_cut` itself only needs the instance list.",
     ),
 ]
 

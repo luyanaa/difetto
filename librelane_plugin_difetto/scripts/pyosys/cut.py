@@ -30,6 +30,16 @@ def cut(output, config_in, input):
             exclude_io_args.append("-exclude_io")
             exclude_io_args.append(io)
 
+    macro_args = []
+    for entry in config.get("DFT_MACRO_CUT_LIST") or []:
+        instance = entry["instance"] if isinstance(entry, dict) else entry
+        if not instance:
+            raise click.ClickException(
+                "DFT_MACRO_CUT_LIST entry without an instance name: "
+                f"{entry!r}")
+        macro_args.append("-macro")
+        macro_args.append(instance)
+
     d.run_pass(
         "sdff_cut",
         "-json_mapping",
@@ -39,6 +49,7 @@ def cut(output, config_in, input):
         "-clock",
         config["DFT_TEST_CLOCK_WIRE"],
         *exclude_io_args,
+        *macro_args,
     )
     d.run_pass("hierarchy")
     d.run_pass("flatten")
