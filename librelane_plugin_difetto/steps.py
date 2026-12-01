@@ -475,7 +475,7 @@ class FaultCoverage(Step):
     name = "Independent Fault Coverage"
 
     inputs = [DesignFormat.bench, DesignFormat.raw_tvs, DesignFormat.raw_au]
-    outputs = [DesignFormat.fault_coverage]
+    outputs = [DesignFormat.fault_coverage, DesignFormat.fault_exclusions]
 
     config_vars = Step.config_vars + [
         Variable(
@@ -513,6 +513,13 @@ class FaultCoverage(Step):
             "How many of the patterns that detect otherwise-undetected faults "
             "to keep in the report.",
         ),
+        Variable(
+            "DFT_FAULT_SIM_RANDOM_TRIES",
+            Optional[int],
+            "Random patterns to try when neither the pattern set nor the "
+            "equivalence checker produced a test for a fault that is provably "
+            "detectable. A hit becomes a test vector in the report.",
+        ),
     ]
 
     def get_command(self, state_in):
@@ -543,6 +550,12 @@ class FaultCoverage(Step):
             ])
             if (witnesses := self.config["DFT_FAULT_SIM_WITNESSES"]) is not None:
                 cmd.extend(["--witnesses", str(witnesses)])
+            if (tries := self.config["DFT_FAULT_SIM_RANDOM_TRIES"]) is not None:
+                cmd.extend(["--random-tries", str(tries)])
+            cmd.extend([
+                "--exclusions-out",
+                str(state_in[DesignFormat.fault_exclusions]),
+            ])
         return cmd
 
     def run(self, state_in, **kwargs):
@@ -561,8 +574,9 @@ class FaultCoverage(Step):
             "design__faultsim__faults__undetected": summary["undetected"],
         }
         if classes := summary.get("classes"):
-            # the class-level figure: undetected-but-proven-redundant classes
-            # leave the denominator, which is what makes this the comparable one
+            # the class-level figures: undetected-but-proven-redundant classes
+            # leave the denominator, which is what makes these the comparable
+            # ones, and dominance collapsing is what a target list looks like
             metric_updates.update({
                 "design__faultsim__testable_coverage": Decimal(
                     str(round(classes["testable_coverage"], 4))),
@@ -570,6 +584,11 @@ class FaultCoverage(Step):
                 "design__faultsim__classes__detected": classes["detected_classes"],
                 "design__faultsim__classes__redundant": classes["redundant"],
                 "design__faultsim__classes__missed": classes["missed"],
+                "design__faultsim__classes__witnessed": classes["witness_verified"],
+                "design__faultsim__dominance__dropped":
+                    classes["dominance_dropped"],
+                "design__faultsim__dominance__coverage": Decimal(
+                    str(round(classes["dominance_coverage"], 4))),
             })
         # the tool's own claim, carried beside ours so the pair is in one place
         reported = getattr(state_in, "metrics", None) or {}
@@ -579,7 +598,10 @@ class FaultCoverage(Step):
         ):
             if (value := reported.get(key)) is not None:
                 metric_updates[metric] = value
-        return {DesignFormat.fault_coverage: Path(out_path)}, metric_updates
+        return {
+            DesignFormat.fault_coverage: Path(out_path),
+            DesignFormat.fault_exclusions: state_in[DesignFormat.fault_exclusions],
+        }, metric_updates
 
 
 @Step.factory.register()
@@ -777,6 +799,12 @@ DesignFormat(
     "fault_coverage",
     "fault-coverage.json",
     "Independent Stuck-At Fault Coverage (Uncollapsed Fault List)",
+).register()
+
+DesignFormat(
+    "fault_exclusions",
+    "fault-exclusions.json",
+    "Proven-Redundant Faults, for Downstream Fault Lists",
 ).register()
 
 

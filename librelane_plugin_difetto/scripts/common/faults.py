@@ -380,10 +380,75 @@ def equivalence_classes(bench: Bench, faults: Sequence[Fault],
     return classes, violations
 
 
+def _dominance_rules(gate):
+    """``(dominator, dominated)`` pairs: a test for the second tests the first.
+
+    Detecting an input stuck at 1 on an AND gate needs the other inputs at 1 and
+    this one at 0, so the output is 0 while the faulted gate would be 1 -- which
+    is exactly what the output stuck at 1 needs. So the output fault is
+    *dominated* and need not be targeted: any pattern that catches the input
+    fault catches it too. (For NAND/OR/NOR the same argument with the polarity
+    that forces the gate's output to the opposite of its fault value.)
+
+    Dropping a dominator is only sound when the dominated fault is kept, so the
+    caller applies these pairs on the collapsed class list and checks them.
+    """
+
+    n = range(len(gate.args))
+    if gate.kind == "AND":
+        return [((gate.name, None, 1), (gate.name, i, 1)) for i in n]
+    if gate.kind == "NAND":
+        return [((gate.name, None, 0), (gate.name, i, 1)) for i in n]
+    if gate.kind == "OR":
+        return [((gate.name, None, 0), (gate.name, i, 0)) for i in n]
+    if gate.kind == "NOR":
+        return [((gate.name, None, 1), (gate.name, i, 0)) for i in n]
+    return []
+
+
+def dominance_collapse(bench: Bench, faults: Sequence[Fault],
+                       masks: Sequence[int], classes: Sequence[Sequence[int]]):
+    """Drop dominated classes, keeping the ones that imply them.
+
+    Dominance is verified the same way equivalence is: a test for the dominated
+    fault must also be a test for the dominator, so the dominator's mask has to
+    contain the dominated one's. A pair that fails that check is reported, not
+    applied -- dominance is a claim about *all* patterns, and this pattern set is
+    the only witness we have to falsify it.
+    """
+
+    where = {(fault.net, fault.pin, fault.value): index
+             for index, fault in enumerate(faults)}
+    class_of = {}
+    for number, cls in enumerate(classes):
+        for index in cls:
+            class_of[index] = number
+    dropped = set()
+    violations = []
+    for gate in bench.gates:
+        for dominator, dominated in _dominance_rules(gate):
+            if dominator not in where or dominated not in where:
+                continue
+            big = class_of[where[dominator]]
+            small = class_of[where[dominated]]
+            if big == small:
+                continue
+            if masks[where[dominated]] & ~masks[where[dominator]]:
+                violations.append(
+                    f"{gate.name} ({gate.kind}): "
+                    f"{faults[where[dominated]]} is not dominated by "
+                    f"{faults[where[dominator]]} under these patterns"
+                )
+                continue
+            dropped.add(big)
+    return dropped, violations
+
+
 def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
                  classes: Sequence[Sequence[int]], patterns: int,
                  *, redundant: int = 0, missed: int = 0,
-                 witness_unverified: int = 0) -> dict:
+                 witness_verified: int = 0, witness_unverified: int = 0,
+                 dominance: Sequence[int] = ()) -> dict:
     """Coverage over equivalence classes, the way ATPG tools report it.
 
     ``redundant`` is how many *undetected classes* were proven redundant with an
@@ -393,18 +458,32 @@ def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
     proof exists for it.
     """
 
+    dominance = set(dominance)
+    kept = [number for number in range(len(classes)) if number not in dominance]
     detected = sum(1 for cls in classes if masks[cls[0]])
     undetected = len(classes) - detected
     testable = len(classes) - redundant
+
+    # after dominance collapsing the denominator is the classes that still have
+    # to be targeted, minus the ones proven redundant among those
+    kept_detected = sum(1 for number in kept if masks[classes[number][0]])
+    kept_redundant = min(redundant, len(kept))
+    kept_testable = len(kept) - kept_redundant
+
     return {
         "classes": len(classes),
         "detected_classes": detected,
         "undetected_classes": undetected,
         "redundant": redundant,
         "missed": missed,
+        "witness_verified": witness_verified,
         "witness_unverified": witness_unverified,
         "testable_classes": testable,
         "testable_coverage": (100.0 * detected / testable) if testable else 0.0,
+        "dominance_dropped": len(dominance),
+        "dominance_classes": len(kept),
+        "dominance_coverage": (100.0 * kept_detected / kept_testable)
+                              if kept_testable else 0.0,
         "patterns": patterns,
     }
 

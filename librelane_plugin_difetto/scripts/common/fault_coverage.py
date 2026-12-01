@@ -17,6 +17,7 @@ plugin's environment.
 """
 
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -109,7 +110,8 @@ class Equivalence:
 
 def coverage(bench, patterns, golden=None, *, max_faults=None,
              undetected_limit=0, prover=None, collapse=True,
-             witnesses=0):
+             witnesses=0, random_tries=1024, exclusions_out=None,
+             bench_digest=None):
     """Simulate every stuck-at fault against a pattern set.
 
     ``patterns`` and ``golden`` are lists of bit strings; ``golden`` may be
@@ -155,8 +157,10 @@ def coverage(bench, patterns, golden=None, *, max_faults=None,
         return summary
 
     classes, violations = engine.equivalence_classes(bench, faults, masks)
-    redundant = missed = unverified = 0
+    redundant = missed = verified = unverified = 0
     proofs = []
+    exclusions = []
+    dominance: set = set()
     if prover is not None:
         for cls in classes:
             if masks[cls[0]]:
@@ -165,30 +169,82 @@ def coverage(bench, patterns, golden=None, *, max_faults=None,
             verdict = prover.prove(fault)
             if verdict["equivalent"]:
                 redundant += 1
+                exclusions.append(str(fault))
                 continue
+            # not equivalent *is* the proof that some pattern detects it: the
+            # verdict stands on its own, only the printed pattern is a bonus
+            missed += 1
+            entry = {"fault": str(fault), "witness": None}
             witness = verdict["witness"]
-            if witness is None:
-                missed += 1
-                proofs.append({"fault": str(fault), "witness": None,
-                               "note": "not equivalent but no pattern printed"})
-                continue
-            if _witness_detects(bench, faults, cls, witness):
-                missed += 1
-                if len(proofs) < max(witnesses, 0):
-                    proofs.append({"fault": str(fault), "witness": witness})
+            if witness is not None and _witness_detects(bench, faults, cls, witness):
+                verified += 1
+                entry["witness"] = witness
+                entry["source"] = "equivalence checker"
             else:
-                unverified += 1
-                proofs.append({"fault": str(fault), "witness": witness,
-                               "note": "the printed pattern does not detect it "
-                                       "when simulated"})
+                found = random_search(bench, fault, random_tries, seed=len(exclusions) + 1)
+                if found is not None:
+                    verified += 1
+                    entry["witness"] = found
+                    entry["source"] = "random search"
+                else:
+                    unverified += 1
+                    if witness is not None:
+                        entry["note"] = ("the printed pattern does not detect it "
+                                         "when simulated, and no random pattern did")
+                    else:
+                        entry["note"] = "no pattern printed, and no random pattern found"
+            if len(proofs) < max(witnesses, 0) or entry["witness"] is None:
+                proofs.append(entry)
 
+    dominance, dominance_violations = engine.dominance_collapse(
+        bench, faults, masks, classes)
     summary["classes"] = engine.class_report(
         bench, faults, masks, classes, bits, redundant=redundant, missed=missed,
-        witness_unverified=unverified)
+        witness_verified=verified, witness_unverified=unverified,
+        dominance=dominance)
     summary["classes"]["violations"] = violations
+    summary["classes"]["dominance_violations"] = dominance_violations
+    if exclusions:
+        summary["classes"]["exclusions"] = {
+            "reason": "proven redundant: the faulted netlist is equivalent to "
+                      "the good one, so no pattern can detect it",
+            "faults": exclusions,
+        }
     if proofs:
         summary["classes"]["proofs"] = proofs
+    if exclusions_out:
+        pathlib.Path(exclusions_out).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(exclusions_out).write_text(
+            json.dumps({
+                "schema": 1,
+                "fault_model": "stuck-at",
+                "fault_list": "equivalence-collapsed",
+                "bench_sha256": bench_digest,
+                "classes": len(classes),
+                "faults": sorted(exclusions),
+            }, indent=2, sort_keys=True) + "\n", encoding="utf8")
     return summary
+
+
+def random_search(bench, fault, tries, seed=1):
+    """Look for a pattern that detects ``fault``, with bit-parallel patterns.
+
+    The pattern set comes from ATPG; this is the only other source of tests here.
+    It is cheap (a few thousand patterns at once) and it turns "detectable but no
+    usable pattern" into an actual test vector, which is worth having when an
+    ATPG tool's own witness cannot be reproduced.
+    """
+
+    import random
+
+    generator = random.Random(seed)
+    assignment = {name: generator.getrandbits(tries) for name in bench.inputs}
+    good = bench.evaluate(assignment, tries)
+    mask = engine.simulate_fault(bench, good, fault, tries)
+    if not mask:
+        return None
+    index = (mask & -mask).bit_length() - 1
+    return "".join(str(assignment[name] >> index & 1) for name in bench.inputs)
 
 
 def _witness_detects(bench, faults, cls, witness):
@@ -233,6 +289,12 @@ def main(argv=None):
                              "next to --output)")
     parser.add_argument("--witnesses", type=int, default=0,
                         help="keep this many witness patterns in the report")
+    parser.add_argument("--random-tries", type=int, default=1024,
+                        help="random patterns to try when neither the pattern "
+                             "set nor the equivalence checker produced a test "
+                             "for a fault that is provably detectable")
+    parser.add_argument("--exclusions-out",
+                        help="write the faults proven redundant to this file")
     args = parser.parse_args(argv)
 
     bench = engine.Bench.parse(open(args.bench, encoding="utf8").read())
@@ -255,7 +317,11 @@ def main(argv=None):
         summary = coverage(bench, patterns, golden, max_faults=args.max_faults,
                            undetected_limit=args.undetected_examples,
                            prover=prover, collapse=not args.no_collapse,
-                           witnesses=args.witnesses)
+                           witnesses=args.witnesses,
+                           random_tries=args.random_tries,
+                           exclusions_out=args.exclusions_out,
+                           bench_digest=hashlib.sha256(
+                               pathlib.Path(args.bench).read_bytes()).hexdigest())
     except engine.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
