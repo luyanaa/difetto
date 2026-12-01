@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Mohamed Gaber
 import os
+import sys
+import json
 import math
 import subprocess
 from decimal import Decimal
@@ -453,6 +455,96 @@ class QuaighSim(Step):
 
 
 @Step.factory.register()
+class FaultCoverage(Step):
+    """Simulates every stuck-at fault against the ATPG patterns, independently.
+
+    The coverage the flow reports otherwise comes from the same tool that wrote
+    the patterns, so a mistake in that tool would be reported as a good number.
+    This step re-simulates the cutaway netlist directly: uncollapsed fault list,
+    pattern-parallel simulation, detection judged against the golden outputs.
+    Before it believes any of it, it checks itself by reproducing those golden
+    outputs from the netlist (``golden_checked``).
+
+    The result is a *different* fault universe from Quaigh's -- uncollapsed, and
+    without removing redundant faults -- so the two ratios are recorded side by
+    side rather than compared by equality. What the pair says is whether the
+    patterns detect what the tool claims they detect.
+    """
+
+    id = "Difetto.FaultCoverage"
+    name = "Independent Fault Coverage"
+
+    inputs = [DesignFormat.bench, DesignFormat.raw_tvs, DesignFormat.raw_au]
+    outputs = [DesignFormat.fault_coverage]
+
+    config_vars = Step.config_vars + [
+        Variable(
+            "DFT_FAULT_SIM",
+            bool,
+            "Simulate the uncollapsed stuck-at fault list against the ATPG "
+            "patterns, independently of Quaigh.",
+            default=True,
+        ),
+        Variable(
+            "DFT_FAULT_SIM_MAX_FAULTS",
+            Optional[int],
+            "Simulate only the first N faults of the list. For a quick check on a "
+            "large design; the report records when it was capped.",
+        ),
+        Variable(
+            "DFT_FAULT_SIM_UNDETECTED_EXAMPLES",
+            Optional[int],
+            "How many undetected faults to name in the report.",
+        ),
+    ]
+
+    def get_command(self, state_in):
+        out_path = str(state_in[DesignFormat.fault_coverage])
+        cmd = [
+            sys.executable,
+            os.path.join(__file_dir__, "scripts", "common", "fault_coverage.py"),
+            "--bench",
+            str(state_in[DesignFormat.bench]),
+            "--tvs",
+            str(state_in[DesignFormat.raw_tvs]),
+            "--golden",
+            str(state_in[DesignFormat.raw_au]),
+            "--output",
+            out_path,
+        ]
+        if (limit := self.config["DFT_FAULT_SIM_MAX_FAULTS"]) is not None:
+            cmd.extend(["--max-faults", str(limit)])
+        if (examples := self.config["DFT_FAULT_SIM_UNDETECTED_EXAMPLES"]) is not None:
+            cmd.extend(["--undetected-examples", str(examples)])
+        return cmd
+
+    def run(self, state_in, **kwargs):
+        out_path = os.path.join(
+            self.step_dir,
+            f"{self.config['DESIGN_NAME']}.{DesignFormat.fault_coverage.extension}",
+        )
+        self.run_subprocess(self.get_command(state_in))
+        with open(out_path, encoding="utf8") as f:
+            summary = json.load(f)
+
+        metric_updates = {
+            "design__faultsim__coverage": Decimal(str(round(summary["ratio"], 4))),
+            "design__faultsim__faults": summary["faults"],
+            "design__faultsim__faults__detected": summary["detected"],
+            "design__faultsim__faults__undetected": summary["undetected"],
+        }
+        # the tool's own claim, carried beside ours so the pair is in one place
+        reported = getattr(state_in, "metrics", None) or {}
+        for key, metric in (
+            ("design__atpg__coverage", "design__faultsim__coverage__atpg_reported"),
+            ("design__atpg__faults__detected", "design__faultsim__atpg_detected"),
+        ):
+            if (value := reported.get(key)) is not None:
+                metric_updates[metric] = value
+        return {DesignFormat.fault_coverage: Path(out_path)}, metric_updates
+
+
+@Step.factory.register()
 class Chain(OpenROADStep):
     """
     Uses OpenROAD to create scan chain(s) between registers.
@@ -641,6 +733,12 @@ DesignFormat(
     "contract",
     "pattern-contract.json",
     "Test Pattern / Artifact Contract",
+).register()
+
+DesignFormat(
+    "fault_coverage",
+    "fault-coverage.json",
+    "Independent Stuck-At Fault Coverage (Uncollapsed Fault List)",
 ).register()
 
 

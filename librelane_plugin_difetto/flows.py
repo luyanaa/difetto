@@ -57,7 +57,12 @@ class DifettoPNR(Classic):
 
 @Flow.factory.register()
 class DifettoATPG(SequentialFlow):
-    Steps = [Difetto.WriteBench, Difetto.QuaighATPG, Difetto.QuaighSim]
+    Steps = [
+        Difetto.WriteBench,
+        Difetto.QuaighATPG,
+        Difetto.QuaighSim,
+        Difetto.FaultCoverage,
+    ]
 
 
 @Flow.factory.register()
