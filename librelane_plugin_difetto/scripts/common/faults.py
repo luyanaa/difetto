@@ -198,6 +198,65 @@ def enumerate_faults(bench: Bench) -> List[Fault]:
     return faults
 
 
+def faulty_bench(text: str, fault: Fault) -> str:
+    """The same netlist with one stuck-at fault written into it.
+
+    This is what turns "these patterns do not detect it" into "no pattern can":
+    hand the result to a SAT-based equivalence checker, and if the two netlists
+    are equivalent the fault is redundant.
+
+    The rewrite depends on what the fault sits on. A gate output becomes a
+    constant gate (every consumer then sees it, because the driver changed); a
+    primary input or a constant net cannot be given a driver, so its consumers
+    read a constant instead; a pin fault changes exactly one argument of exactly
+    one gate. Constant gates are referenced by name, reusing one the netlist
+    already declares, because a BENCH argument has to be a net, not a call.
+    """
+
+    lines = text.splitlines()
+    gate_names = set()
+    first_gate = None
+    for index, raw in enumerate(lines):
+        match = GATE_RX.match(raw.strip())
+        if match is None:
+            continue
+        if first_gate is None:
+            first_gate = index
+        gate_names.add(match["name"])
+    if first_gate is None:
+        raise BenchError("the BENCH has no gates")
+
+    constant = "__fault_vdd__" if fault.value else "__fault_vss__"
+    suffix = 0
+    while constant in gate_names:
+        suffix += 1
+        constant = ("__fault_vdd__" if fault.value else "__fault_vss__") + f"_{suffix}"
+    extra = f"{constant} = {'VDD' if fault.value else 'VSS'}()"
+
+    replace_driver = fault.pin is None and fault.net in gate_names
+    out = []
+    for raw in lines:
+        line = raw.strip()
+        match = GATE_RX.match(line)
+        if match is None:
+            out.append(raw)
+            continue
+        name, kind = match["name"], match["kind"]
+        args = [a.strip() for a in match["args"].split(",") if a.strip()]
+        if replace_driver and name == fault.net:
+            # BENCH has no alias gate: a stuck net is a buffer of a constant
+            out.append(f"{name} = BUF({constant})")
+            continue
+        if fault.pin is not None and name == fault.net and fault.pin < len(args):
+            args[fault.pin] = constant
+        elif fault.pin is None and not replace_driver and fault.net in args:
+            args = [constant if arg == fault.net else arg for arg in args]
+        out.append(f"{name} = {kind}({', '.join(args)})")
+    if extra is not None:
+        out.insert(first_gate, extra)
+    return "\n".join(out) + "\n"
+
+
 def _cone(bench: Bench, fault: Fault) -> List[int]:
     """The gates a fault can reach, in topological order."""
 
@@ -251,6 +310,103 @@ def simulate_fault(bench: Bench, good: Dict[str, int], fault: Fault,
     if fault.pin is None and fault.net in bench.outputs:
         difference |= good[fault.net] ^ forced
     return difference
+
+
+#: Classic equivalence collapsing, as rules over *this* fault list. Each entry is
+#: the set of faults one stuck-at site stands for: for a two-input AND, the
+#: output stuck at 0 and either input stuck at 0 are indistinguishable, because
+#: all three force the gate to 0.
+def _collapse_rules(gate):
+    n = range(len(gate.args))
+    if gate.kind == "AND":
+        return [[(gate.name, None, 0)] + [(gate.name, i, 0) for i in n]]
+    if gate.kind == "NAND":
+        # out stuck at 1 is the value any input stuck at 0 produces
+        return [[(gate.name, None, 1)] + [(gate.name, i, 0) for i in n]]
+    if gate.kind == "OR":
+        return [[(gate.name, None, 1)] + [(gate.name, i, 1) for i in n]]
+    if gate.kind == "NOR":
+        return [[(gate.name, None, 0)] + [(gate.name, i, 1) for i in n]]
+    if gate.kind == "BUF":
+        return [[(gate.name, None, 0), (gate.name, 0, 0)],
+                [(gate.name, None, 1), (gate.name, 0, 1)]]
+    if gate.kind == "NOT":
+        return [[(gate.name, None, 0), (gate.name, 0, 1)],
+                [(gate.name, None, 1), (gate.name, 0, 0)]]
+    return []  # XOR/XNOR and constants collapse with nothing
+
+
+def equivalence_classes(bench: Bench, faults: Sequence[Fault],
+                        masks: Sequence[int]):
+    """Group the fault list into equivalence classes, and check the grouping.
+
+    Every rule of :func:`_collapse_rules` is a claim that the members cannot be
+    told apart by *any* input assignment -- which means, in particular, that this
+    pattern set must give them identical detection masks. That is the check
+    below: a rule whose members disagree is not applied, and is reported as a
+    violation instead of quietly shrinking the fault list.
+
+    Returns ``(classes, violations)``; ``classes`` holds indices into ``faults``.
+    Faults no rule collects are their own class, so the classes always partition
+    the list.
+    """
+
+    where = {(fault.net, fault.pin, fault.value): index
+             for index, fault in enumerate(faults)}
+    classes: List[List[int]] = []
+    violations: List[str] = []
+    grouped = set()
+    for gate in bench.gates:
+        for rule in _collapse_rules(gate):
+            members = [where[key] for key in rule if key in where]
+            if len(members) < 2:
+                continue
+            distinct = {masks[index] for index in members}
+            if len(distinct) == 1:
+                classes.append(members)
+                grouped.update(members)
+            else:
+                # the rule says these are the same fault; the simulation says
+                # they are not, so the rule (or the fault list) has to be
+                # looked at rather than trusted
+                violations.append(
+                    f"{gate.name} ({gate.kind}): collapsing rules group "
+                    + ", ".join(str(faults[index]) for index in members)
+                    + f" but they have {len(distinct)} different detection masks"
+                )
+    for index in range(len(faults)):
+        if index not in grouped:
+            classes.append([index])
+    return classes, violations
+
+
+def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
+                 classes: Sequence[Sequence[int]], patterns: int,
+                 *, redundant: int = 0, missed: int = 0,
+                 witness_unverified: int = 0) -> dict:
+    """Coverage over equivalence classes, the way ATPG tools report it.
+
+    ``redundant`` is how many *undetected classes* were proven redundant with an
+    equivalence check; those leave the denominator, which is what makes this
+    comparable to a "testable coverage" figure. Nothing is removed on the
+    strength of the simulation alone: a class leaves the denominator only when a
+    proof exists for it.
+    """
+
+    detected = sum(1 for cls in classes if masks[cls[0]])
+    undetected = len(classes) - detected
+    testable = len(classes) - redundant
+    return {
+        "classes": len(classes),
+        "detected_classes": detected,
+        "undetected_classes": undetected,
+        "redundant": redundant,
+        "missed": missed,
+        "witness_unverified": witness_unverified,
+        "testable_classes": testable,
+        "testable_coverage": (100.0 * detected / testable) if testable else 0.0,
+        "patterns": patterns,
+    }
 
 
 def detected_by(mask: int, patterns: int) -> int:

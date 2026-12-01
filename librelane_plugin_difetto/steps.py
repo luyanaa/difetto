@@ -496,6 +496,23 @@ class FaultCoverage(Step):
             Optional[int],
             "How many undetected faults to name in the report.",
         ),
+        Variable(
+            "DFT_FAULT_SIM_PROVE_REDUNDANT",
+            bool,
+            "Collapse the fault list into equivalence classes and prove each "
+            "undetected class redundant with an equivalence check, so the "
+            "classes that cannot ever be detected leave the denominator. The "
+            "coverage this enables is the one comparable to a testable-coverage "
+            "figure; it also reports any undetected fault that turns out to be "
+            "detectable, with the pattern that detects it.",
+            default=True,
+        ),
+        Variable(
+            "DFT_FAULT_SIM_WITNESSES",
+            Optional[int],
+            "How many of the patterns that detect otherwise-undetected faults "
+            "to keep in the report.",
+        ),
     ]
 
     def get_command(self, state_in):
@@ -516,6 +533,16 @@ class FaultCoverage(Step):
             cmd.extend(["--max-faults", str(limit)])
         if (examples := self.config["DFT_FAULT_SIM_UNDETECTED_EXAMPLES"]) is not None:
             cmd.extend(["--undetected-examples", str(examples)])
+        if self.config["DFT_FAULT_SIM_PROVE_REDUNDANT"]:
+            cmd.extend([
+                "--prove",
+                "--quaigh",
+                "quaigh",
+                "--workdir",
+                os.path.join(self.step_dir, "faultsim"),
+            ])
+            if (witnesses := self.config["DFT_FAULT_SIM_WITNESSES"]) is not None:
+                cmd.extend(["--witnesses", str(witnesses)])
         return cmd
 
     def run(self, state_in, **kwargs):
@@ -533,6 +560,17 @@ class FaultCoverage(Step):
             "design__faultsim__faults__detected": summary["detected"],
             "design__faultsim__faults__undetected": summary["undetected"],
         }
+        if classes := summary.get("classes"):
+            # the class-level figure: undetected-but-proven-redundant classes
+            # leave the denominator, which is what makes this the comparable one
+            metric_updates.update({
+                "design__faultsim__testable_coverage": Decimal(
+                    str(round(classes["testable_coverage"], 4))),
+                "design__faultsim__classes": classes["classes"],
+                "design__faultsim__classes__detected": classes["detected_classes"],
+                "design__faultsim__classes__redundant": classes["redundant"],
+                "design__faultsim__classes__missed": classes["missed"],
+            })
         # the tool's own claim, carried beside ours so the pair is in one place
         reported = getattr(state_in, "metrics", None) or {}
         for key, metric in (
