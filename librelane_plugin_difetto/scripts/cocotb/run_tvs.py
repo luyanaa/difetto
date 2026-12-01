@@ -1,3 +1,4 @@
+import itertools
 import os
 import sys
 import json
@@ -14,6 +15,13 @@ __file_dir__ = Path(__file__).absolute().parent
 
 sys.path.append(str(__file_dir__.parent / "common"))
 
+from contract import (
+    ContractError,
+    check_batch,
+    check_files,
+    check_patterns,
+    load,
+)
 from patterns import read_patterns_bin
 
 
@@ -29,8 +37,38 @@ async def chain_test(dut: HierarchyObject):
     with open(config_json, encoding="utf8") as f:
         config = json.load(f)
 
+    # Before anything else: are these the patterns, golden outputs and mask that
+    # belong to this netlist? `zip()` over two streams stops at the shorter one,
+    # so a truncated file used to be a pass over fewer patterns than ATPG made.
+    try:
+        contract = load(os.environ["CURRENT_CONTRACT"])
+        # only the pattern artifacts exist in this process: the netlist, chain
+        # YAML and raw ATPG files were verified by the steps that had them
+        check_files(
+            contract,
+            {
+                "outputs": {
+                    "tvs": os.environ["CURRENT_TVS"],
+                    "au": os.environ["CURRENT_AU"],
+                    "mask": os.environ["CURRENT_MASK"],
+                }
+            },
+            groups=("outputs",),
+        )
+        check_batch(
+            contract, batch_from=batch_from, batch_to=batch_to
+        )
+    except ContractError as error:
+        raise AssertionError(f"pattern contract: {error}") from None
+
     with open(os.environ["CURRENT_MASK"], "rb") as f:
         mask = next(read_patterns_bin(f))
+
+    if len(mask) != contract["chain_length"]:
+        raise AssertionError(
+            f"the mask is {len(mask)} bits but the chain is "
+            f"{contract['chain_length']}: the mask is from another chain"
+        )
 
     tm_s = config["DFT_TEST_MODE_WIRE"]
     tck_s = config["DFT_TEST_CLOCK_WIRE"]
@@ -61,15 +99,35 @@ async def chain_test(dut: HierarchyObject):
     diff_dir.mkdir(parents=True, exist_ok=True)
 
     bad_values = 0
+    ran = 0
     with (
         open(os.environ["CURRENT_TVS"], "rb") as tvs_f,
         open(os.environ["CURRENT_AU"], "rb") as au_f,
     ):
-        for i, (tv, au) in enumerate(
-            zip(read_patterns_bin(tvs_f), read_patterns_bin(au_f))
+        # zip_longest, not zip: unequal streams are exactly the failure this
+        # guard exists for, and it must be reported, not absorbed
+        for i, pair in enumerate(
+            itertools.zip_longest(read_patterns_bin(tvs_f), read_patterns_bin(au_f))
         ):
+            if None in pair:
+                raise AssertionError(
+                    f"test vectors and golden outputs differ in length: the pair "
+                    f"for pattern {i} is incomplete, so the comparison would have "
+                    "stopped at the shorter file"
+                )
+            tv, au = pair
+            try:
+                check_patterns(
+                    contract, [tv], width_key="chain_length", what="test vector"
+                )
+                check_patterns(
+                    contract, [au], width_key="chain_length", what="golden output"
+                )
+            except ContractError as error:
+                raise AssertionError(f"pattern contract: {error}") from None
             if i < batch_from or (batch_to != -1 and i > batch_to):
                 continue
+            ran += 1
             cocotb.log.info(f"Running test vector {i}…")
             with open(diff_dir / f"tv_{i}.log", "w", encoding="utf8") as diff_f:
                 diff = await run_scan(
@@ -91,6 +149,11 @@ async def chain_test(dut: HierarchyObject):
             else:
                 cocotb.log.info(f"Test vector {i} succeeded.")
 
+    # a batch that ran nothing is not a pass
+    if ran == 0:
+        raise AssertionError(
+            f"no test vector ran for batch {batch_from}..{batch_to}"
+        )
     assert bad_values == 0, "One or more test chains did not respond as expected."
 
 
@@ -114,12 +177,6 @@ if __name__ == "__main__":
         required=True,
         type=click.Path(exists=True, file_okay=True, dir_okay=False, readable=True),
     )
-    # @click.option(
-    #     "-D",
-    #     "--define",
-    #     type=str,
-    #     multiple=True,
-    # )
     @click.option(
         "--au",
         required=True,
@@ -136,6 +193,11 @@ if __name__ == "__main__":
         type=click.Path(exists=True, file_okay=True, dir_okay=False, readable=True),
     )
     @click.option(
+        "--contract",
+        required=True,
+        type=click.Path(exists=True, file_okay=True, dir_okay=False, readable=True),
+    )
+    @click.option(
         "--batch-from",
         required=False,
         type=int,
@@ -148,7 +210,7 @@ if __name__ == "__main__":
         default=-1,
     )
     @click.argument("sources", nargs=-1)
-    def main(step_dir, config, au, tvs, mask, sources, batch_from, batch_to):
+    def main(step_dir, config, au, tvs, mask, contract, sources, batch_from, batch_to):
         config_dict = json.load(open(config, encoding="utf8"))
         runner = get_runner(config_dict["DFT_COCOTB_SIM"])
         print("%OL_CREATE_REPORT compile.rpt", flush=True)
@@ -169,6 +231,7 @@ if __name__ == "__main__":
             "CURRENT_AU": au,
             "CURRENT_TVS": tvs,
             "CURRENT_MASK": mask,
+            "CURRENT_CONTRACT": contract,
             "STEP_CONFIG": config,
             "STEP_DIR": step_dir,
             "BATCH_FROM": str(batch_from),

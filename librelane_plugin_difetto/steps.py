@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Mohamed Gaber
 import os
-import re
 import math
 import subprocess
 from decimal import Decimal
@@ -9,7 +8,9 @@ from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, ClassVar, List, Literal, Optional, Set, Tuple
 
-from .scripts.common.patterns import read_patterns_bin
+from .scripts.common.atpg_report import AtpgReportError, check_pattern_count
+from .scripts.common.atpg_report import parse as parse_atpg_report
+from .scripts.common.patterns import read_patterns_bin, read_patterns_text
 
 from librelane.steps import Step, StepException
 from librelane.steps.tclstep import TclStep
@@ -325,28 +326,90 @@ class QuaighATPG(Step):
     inputs = [DesignFormat.bench]
     outputs = [DesignFormat.raw_tvs]
 
+    config_vars = Step.config_vars + [
+        Variable(
+            "DFT_ATPG_NUM_RANDOM",
+            Optional[int],
+            "How many random patterns Quaigh generates before its SAT-based "
+            "generation starts (`quaigh atpg --num-random`). Unset leaves "
+            "Quaigh's own default.",
+        ),
+        Variable(
+            "DFT_ATPG_SEED",
+            Optional[int],
+            "Seed for Quaigh's random pattern generation (`--seed`). Unset leaves "
+            "Quaigh's own default, which makes the pattern set reproducible only "
+            "up to the tool version.",
+        ),
+        Variable(
+            "DFT_ATPG_NUM_CYCLES",
+            Optional[int],
+            "Attempt sequential patterns for this many cycles (`--num-cycles`). "
+            "Quaigh only does this for random patterns.",
+        ),
+        Variable(
+            "DFT_ATPG_REDUNDANT_FAULTS",
+            bool,
+            "Keep redundant faults instead of removing them up front "
+            "(`--with-redundant-faults`), so they can be reported as redundant "
+            "rather than silently absent from the fault universe.",
+            default=False,
+        ),
+    ]
+
+    def get_command(self, state_in):
+        cmd = [
+            "quaigh",
+            "atpg",
+            "--output",
+            os.path.join(
+                self.step_dir,
+                f"{self.config['DESIGN_NAME']}.{DesignFormat.raw_tvs.extension}",
+            ),
+        ]
+        if (num_random := self.config["DFT_ATPG_NUM_RANDOM"]) is not None:
+            cmd.extend(["--num-random", str(num_random)])
+        if (seed := self.config["DFT_ATPG_SEED"]) is not None:
+            cmd.extend(["--seed", str(seed)])
+        if (num_cycles := self.config["DFT_ATPG_NUM_CYCLES"]) is not None:
+            cmd.extend(["--num-cycles", str(num_cycles)])
+        if self.config["DFT_ATPG_REDUNDANT_FAULTS"]:
+            cmd.append("--with-redundant-faults")
+        cmd.append(str(state_in[DesignFormat.bench]))
+        return cmd
+
     def run(self, state_in, **kwargs):
         out_path = os.path.join(
             self.step_dir,
             f"{self.config['DESIGN_NAME']}.{DesignFormat.raw_tvs.extension}",
         )
-        cmd = [
-            "quaigh",
-            "atpg",
-            "--output",
-            out_path,
-            str(state_in[DesignFormat.bench]),
-        ]
-        self.run_subprocess(cmd)
-        metric_updates = {}
+        self.run_subprocess(self.get_command(state_in))
 
-        coverage_rx = re.compile(r"([\d.]+)% coverage")
-        with open(self.get_log_path(), encoding="utf8") as f:
-            for line in f:
-                if match := coverage_rx.search(line):
-                    metric_updates["design__atpg__coverage"] = Decimal(match[1])
-                    break
+        try:
+            with open(self.get_log_path(), encoding="utf8") as f:
+                # the whole log: Quaigh prints one coverage line per stage, and
+                # the first one is the random stage, not the patterns it writes
+                report = parse_atpg_report(f.read())
+        except AtpgReportError as error:
+            raise StepException(f"ATPG coverage cannot be reported: {error}") from None
 
+        with open(out_path, encoding="utf8") as f:
+            written = sum(1 for _ in read_patterns_text(f))
+        try:
+            check_pattern_count(report, written)
+        except AtpgReportError as error:
+            raise StepException(str(error)) from None
+
+        metric_updates = {
+            "design__atpg__coverage": Decimal(str(report["coverage"])),
+            "design__atpg__faults__unique": report["unique_faults"],
+            "design__atpg__faults__detected": report["detected_faults"],
+            "design__atpg__patterns": report["patterns"],
+        }
+        if "random_coverage" in report:
+            metric_updates["design__atpg__coverage__random"] = Decimal(
+                str(report["random_coverage"])
+            )
         return {DesignFormat.raw_tvs: Path(out_path)}, metric_updates
 
 
@@ -574,6 +637,13 @@ DesignFormat(
 ).register()
 
 
+DesignFormat(
+    "contract",
+    "pattern-contract.json",
+    "Test Pattern / Artifact Contract",
+).register()
+
+
 @Step.factory.register()
 class AssemblePatterns(PyosysStep):
     """
@@ -592,11 +662,12 @@ class AssemblePatterns(PyosysStep):
 
     inputs = [
         DesignFormat.cut_nl,
+        DesignFormat.bench,
         DesignFormat.chain_yml,
         DesignFormat.raw_au,
         DesignFormat.raw_tvs,
     ]
-    outputs = [DesignFormat.au, DesignFormat.tvs, DesignFormat.mask]
+    outputs = [DesignFormat.au, DesignFormat.tvs, DesignFormat.mask, DesignFormat.contract]
 
     def get_script_path(self):
         return os.path.join(__file_dir__, "scripts", "pyosys", "assemble.py")
@@ -633,6 +704,9 @@ class AssemblePatterns(PyosysStep):
         state_out[DesignFormat.au] = Path(f"{out_pfx}.{DesignFormat.au.extension}")
         state_out[DesignFormat.tvs] = Path(f"{out_pfx}.{DesignFormat.tvs.extension}")
         state_out[DesignFormat.mask] = Path(f"{out_pfx}.{DesignFormat.mask.extension}")
+        state_out[DesignFormat.contract] = Path(
+            f"{out_pfx}.{DesignFormat.contract.extension}"
+        )
         return state_out, metrics
 
 
@@ -650,7 +724,12 @@ class SimulateTestVectors(CocotbStep):
     id = "Difetto.SimulateTestVectors"
     name = "Simulate Test Vectors"
 
-    inputs = CocotbStep.inputs + [DesignFormat.au, DesignFormat.tvs, DesignFormat.mask]
+    inputs = CocotbStep.inputs + [
+        DesignFormat.au,
+        DesignFormat.tvs,
+        DesignFormat.mask,
+        DesignFormat.contract,
+    ]
 
     config_vars = (
         CocotbStep.config_vars
@@ -672,6 +751,8 @@ class SimulateTestVectors(CocotbStep):
             str(state_in[DesignFormat.mask]),
             "--au",
             str(state_in[DesignFormat.au]),
+            "--contract",
+            str(state_in[DesignFormat.contract]),
             str(state_in[DesignFormat.nl]),
         ]
 
