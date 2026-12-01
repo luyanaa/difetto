@@ -277,6 +277,21 @@ class Cut(DFTCommon):
 DesignFormat("bench", "bench", "DFT Bench Format").register()
 
 
+def read_bench_ports(path: Path) -> Tuple[List[str], List[str]]:
+    """The `INPUT(...)` and `OUTPUT(...)` names of a BENCH file, in file order."""
+
+    inputs: List[str] = []
+    outputs: List[str] = []
+    with open(path, encoding="utf8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("INPUT(") and line.endswith(")"):
+                inputs.append(line[len("INPUT("):-1])
+            elif line.startswith("OUTPUT(") and line.endswith(")"):
+                outputs.append(line[len("OUTPUT("):-1])
+    return inputs, outputs
+
+
 @Step.factory.register()
 class WriteBench(Step):
     """
@@ -289,6 +304,21 @@ class WriteBench(Step):
 
     inputs = [DesignFormat.cut_nl]
     outputs = [DesignFormat.bench]
+
+    config_vars = Step.config_vars + [
+        Variable(
+            "DFT_ATPG_OPTIMIZE_BENCH",
+            bool,
+            "Simplify the BENCH with `quaigh optimize` before ATPG and "
+            "simulation (`quaigh optimize --output ...`). Off by default: it "
+            "renames every port to `iN`/`xN`, so fault names in a report stop "
+            "naming the design, and it inserts MUX gates of its own. When it is "
+            "on, the port order is checked and the mapping back to the netlist "
+            "names is written next to the BENCH as "
+            "`<design>.bench-port-map.json`.",
+            default=False,
+        ),
+    ]
 
     def run(self, state_in, **kwargs):
         lib_list = self.toolbox.filter_views(self.config, self.config["LIB"])
@@ -306,7 +336,60 @@ class WriteBench(Step):
         for lib in lib_list:
             cmd.extend(["--lib-file", lib])
         self.run_subprocess(cmd)
+        if self.config["DFT_ATPG_OPTIMIZE_BENCH"]:
+            self.optimize(Path(out_path))
         return {DesignFormat.bench: Path(out_path)}, {}
+
+    def optimize(self, bench: Path):
+        """Replace the BENCH with its `quaigh optimize` form, keeping the port map.
+
+        The optimization is worth measuring but not worth trusting blindly: it
+        renames the ports, drops the topological order, writes MUX gates and
+        leaves constant outputs (`OUTPUT(gnd)`) undefined. Everything downstream
+        therefore has to be told the port order it is reading, and the pattern
+        files ATPG writes stay in that order, so a mismatch here would silently
+        relabel every pattern. The port counts are checked and the mapping is
+        written out; anything else stops the step.
+        """
+
+        original = read_bench_ports(bench)
+        optimized = bench.with_name(f"{bench.stem}.opt{bench.suffix}")
+        self.run_subprocess(
+            ["quaigh", "optimize", "--output", str(optimized), str(bench)]
+        )
+        rewritten = read_bench_ports(optimized)
+        for what, before, after in (
+            ("input", original[0], rewritten[0]),
+            ("output", original[1], rewritten[1]),
+        ):
+            if len(before) != len(after):
+                raise StepException(
+                    f"`quaigh optimize` changed the number of {what}s from "
+                    f"{len(before)} to {len(after)}: the pattern files downstream "
+                    "are written in this port order, so the netlists and the "
+                    "patterns would no longer describe the same circuit"
+                )
+        port_map = bench.with_name(f"{bench.name}-port-map.json")
+        port_map.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "note": (
+                        "quaigh optimize renames the ports; the order is kept, so "
+                        "a name in the optimized netlist maps to the original "
+                        "name at the same index"
+                    ),
+                    "inputs": list(original[0]),
+                    "outputs": list(original[1]),
+                    "optimized_inputs": list(rewritten[0]),
+                    "optimized_outputs": list(rewritten[1]),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf8",
+        )
+        os.replace(optimized, bench)
 
 
 DesignFormat(

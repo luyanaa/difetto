@@ -37,6 +37,19 @@ GATE_RX = re.compile(r"^(?P<name>\S+)\s*=\s*(?P<kind>[A-Z0-9_]+)\((?P<args>.*)\)
 
 CONSTANTS = {"VDD": 1, "VCC": 1, "VSS": 0, "GND": 0, "TIEHI": 1, "TIELO": 0}
 
+#: Net names that `quaigh optimize` leaves undefined for a constant output.
+#:
+#: It collapses an output that constant propagation reduced to a constant into
+#: the bare net name `gnd` or `vdd` and writes no gate for it, so a BENCH reader
+#: that insists on every net being driven rejects the file (`OUTPUT(gnd) is not
+#: driven by anything`). These are filled in with the matching constant gate, and
+#: which names had to be filled is recorded on the bench so a report can say so
+#: instead of pretending the file was complete.
+CONSTANT_ALIASES = {
+    "gnd": "VSS", "GND": "VSS", "gnd!": "VSS", "vss": "VSS", "VSS!": "VSS",
+    "vdd": "VDD", "VDD": "VDD", "vdd!": "VDD", "vcc": "VCC", "VCC!": "VCC",
+}
+
 
 class BenchError(RuntimeError):
     """The BENCH is not something this module can simulate."""
@@ -77,23 +90,33 @@ def _apply(kind: str, args: Sequence[int], mask: int) -> int:
         for arg in args[1:]:
             out ^= arg
         return out if kind == "XOR" else ~out & mask
+    if kind in ("MUX", "MUX2"):
+        # (select, then, else): the select last, as `quaigh` writes it
+        if len(args) != 3:
+            raise BenchError(f"MUX takes 3 arguments, got {len(args)}")
+        return (args[0] & args[1]) | (~args[0] & args[2] & mask)
     raise BenchError(f"unknown gate function {kind}")
 
 
 class Bench:
     """A BENCH netlist, indexed for the simulator."""
 
-    def __init__(self, inputs: Sequence[str], outputs: Sequence[str], gates):
+    def __init__(self, inputs: Sequence[str], outputs: Sequence[str], gates,
+                 strict: bool = True):
         self.inputs = tuple(inputs)
         self.outputs = tuple(outputs)
-        self.gates: List[Gate] = list(gates)
+        self.gates: List[Gate] = (
+            list(gates) if strict else _sort_gates(list(gates), self.inputs)
+        )
         self.gate_index: Dict[str, int] = {}
         #: ``{net: [(gate index, argument position), ...]}``
         self.fanout: Dict[str, List[Tuple[int, int]]] = {}
+        #: outputs filled in from :data:`CONSTANT_ALIASES` rather than driven
+        self.filled_constants: Tuple[str, ...] = ()
         self._index()
 
     @classmethod
-    def parse(cls, text: str) -> "Bench":
+    def parse(cls, text: str, strict: bool = True) -> "Bench":
         inputs, outputs, gates = [], [], []
         for number, raw in enumerate(text.splitlines(), start=1):
             line = raw.strip()
@@ -112,7 +135,20 @@ class Bench:
             gates.append(Gate(match["name"], match["kind"], args))
         if not gates:
             raise BenchError("the BENCH has no gates")
-        return cls(inputs, outputs, gates)
+        filled = []
+        defined = {gate.name for gate in gates}
+        for output in outputs:
+            if output in defined or output in inputs:
+                continue
+            kind = CONSTANT_ALIASES.get(output)
+            if kind is None:
+                continue
+            gates.append(Gate(output, kind, ()))
+            defined.add(output)
+            filled.append(output)
+        bench = cls(inputs, outputs, gates, strict=strict)
+        bench.filled_constants = tuple(filled)
+        return bench
 
     def _index(self):
         known = set(self.inputs)
@@ -151,6 +187,44 @@ class Bench:
                 gate.kind, [values[arg] for arg in gate.args], mask
             )
         return values
+
+
+def _sort_gates(gates: List[Gate], inputs: Sequence[str] = ()) -> List[Gate]:
+    """Order gates so every net is defined before it is read.
+
+    `nl2bench` already writes a sorted netlist and this module used to insist on
+    one. `quaigh optimize` does not: it rebuilds the graph and writes it in
+    hash order, so its output has to be sorted here before a fault's cone can be
+    walked in index order.
+    """
+
+    defined = set(inputs)
+    pending = list(gates)
+    for gate in pending:
+        if gate.kind in CONSTANTS:
+            defined.add(gate.name)
+    ordered: List[Gate] = []
+    while pending:
+        progressed = False
+        remaining = []
+        for gate in pending:
+            if all(arg in defined or arg in CONSTANTS for arg in gate.args):
+                ordered.append(gate)
+                defined.add(gate.name)
+                progressed = True
+            else:
+                remaining.append(gate)
+        if not progressed:
+            missing = ", ".join(
+                f"{gate.name} reads {[a for a in gate.args if a not in defined]}"
+                for gate in remaining[:3]
+            )
+            raise BenchError(
+                "the BENCH is not a DAG: "
+                f"{len(remaining)} gate(s) can never be scheduled ({missing})"
+            )
+        pending = remaining
+    return ordered
 
 
 # -- faults -----------------------------------------------------------------
