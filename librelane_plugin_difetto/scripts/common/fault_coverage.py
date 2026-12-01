@@ -157,7 +157,7 @@ def coverage(bench, patterns, golden=None, *, max_faults=None,
         return summary
 
     classes, violations = engine.equivalence_classes(bench, faults, masks)
-    redundant = missed = verified = unverified = 0
+    redundant = missed = verified = unverified = unproven = 0
     proofs = []
     exclusions = []
     dominance: set = set()
@@ -171,28 +171,49 @@ def coverage(bench, patterns, golden=None, *, max_faults=None,
                 redundant += 1
                 exclusions.append(str(fault))
                 continue
-            # not equivalent *is* the proof that some pattern detects it: the
-            # verdict stands on its own, only the printed pattern is a bonus
-            missed += 1
+            # A "not equivalent" verdict is a claim that *some* pattern detects
+            # the fault, but a claim is only as good as the pattern it comes
+            # with: the checker has been observed to answer "not equivalent" for
+            # a fault with no distinguishing input at all, and to print a
+            # pattern that distinguishes nothing. So the verdict alone cannot
+            # put a fault in the denominator of the coverage figure; a pattern
+            # that this module simulates and sees detect it has to exist.
             entry = {"fault": str(fault), "witness": None}
             witness = verdict["witness"]
             if witness is not None and _witness_detects(bench, faults, cls, witness):
                 verified += 1
+                missed += 1
                 entry["witness"] = witness
                 entry["source"] = "equivalence checker"
             else:
                 found = random_search(bench, fault, random_tries, seed=len(exclusions) + 1)
                 if found is not None:
                     verified += 1
+                    missed += 1
                     entry["witness"] = found
                     entry["source"] = "random search"
                 else:
-                    unverified += 1
-                    if witness is not None:
-                        entry["note"] = ("the printed pattern does not detect it "
-                                         "when simulated, and no random pattern did")
+                    # one more pass, four times bigger and with a different
+                    # seed: an observable fault that a few thousand patterns
+                    # miss is easy to mistake for an unobservable one
+                    found = random_search(bench, fault, random_tries * 4,
+                                          seed=1000 + len(exclusions))
+                    if found is not None:
+                        verified += 1
+                        missed += 1
+                        entry["witness"] = found
+                        entry["source"] = "random search (escalated)"
                     else:
-                        entry["note"] = "no pattern printed, and no random pattern found"
+                        unproven += 1
+                        unverified += 1
+                        entry["note"] = (
+                            "the checker says the faulted netlist differs, but neither "
+                            f"the pattern set, nor {random_tries} random patterns, nor "
+                            f"{random_tries * 4} more, nor the pattern the checker "
+                            "printed, detects it: the claim is uncorroborated, so the "
+                            "fault is reported as unproven rather than counted against "
+                            "the design or called redundant"
+                        )
             if len(proofs) < max(witnesses, 0) or entry["witness"] is None:
                 proofs.append(entry)
 
@@ -200,7 +221,7 @@ def coverage(bench, patterns, golden=None, *, max_faults=None,
         bench, faults, masks, classes)
     summary["classes"] = engine.class_report(
         bench, faults, masks, classes, bits, redundant=redundant, missed=missed,
-        witness_verified=verified, witness_unverified=unverified,
+        unproven=unproven, witness_verified=verified, witness_unverified=unverified,
         dominance=dominance)
     summary["classes"]["violations"] = violations
     summary["classes"]["dominance_violations"] = dominance_violations

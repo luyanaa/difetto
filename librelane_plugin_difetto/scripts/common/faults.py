@@ -520,7 +520,7 @@ def dominance_collapse(bench: Bench, faults: Sequence[Fault],
 
 def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
                  classes: Sequence[Sequence[int]], patterns: int,
-                 *, redundant: int = 0, missed: int = 0,
+                 *, redundant: int = 0, missed: int = 0, unproven: int = 0,
                  witness_verified: int = 0, witness_unverified: int = 0,
                  dominance: Sequence[int] = ()) -> dict:
     """Coverage over equivalence classes, the way ATPG tools report it.
@@ -528,21 +528,27 @@ def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
     ``redundant`` is how many *undetected classes* were proven redundant with an
     equivalence check; those leave the denominator, which is what makes this
     comparable to a "testable coverage" figure. Nothing is removed on the
-    strength of the simulation alone: a class leaves the denominator only when a
-    proof exists for it.
+    strength of the simulation alone.
+
+    ``unproven`` is the opposite case, and it exists because an equivalence
+    checker can be wrong in the *other* direction: it can call two netlists
+    different with no pattern that tells them apart. That claim would otherwise
+    count against the design -- an undetectable fault would look like a coverage
+    hole -- so it leaves the denominator too, but it is reported separately and
+    never mixed into ``redundant``, because it is not a proof of anything.
     """
 
     dominance = set(dominance)
     kept = [number for number in range(len(classes)) if number not in dominance]
     detected = sum(1 for cls in classes if masks[cls[0]])
     undetected = len(classes) - detected
-    testable = len(classes) - redundant
+    testable = len(classes) - redundant - unproven
 
     # after dominance collapsing the denominator is the classes that still have
     # to be targeted, minus the ones proven redundant among those
     kept_detected = sum(1 for number in kept if masks[classes[number][0]])
     kept_redundant = min(redundant, len(kept))
-    kept_testable = len(kept) - kept_redundant
+    kept_testable = len(kept) - kept_redundant - min(unproven, len(kept))
 
     return {
         "classes": len(classes),
@@ -550,6 +556,7 @@ def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
         "undetected_classes": undetected,
         "redundant": redundant,
         "missed": missed,
+        "unproven": unproven,
         "witness_verified": witness_verified,
         "witness_unverified": witness_unverified,
         "testable_classes": testable,
