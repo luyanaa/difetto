@@ -29,7 +29,7 @@ stuck at 0/1, or one input pin of one gate (`_5678_/A1`) stuck at 0/1.
 import json
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 INPUT_RX = re.compile(r"^INPUT\((?P<name>.+)\)$")
 OUTPUT_RX = re.compile(r"^OUTPUT\((?P<name>.+)\)$")
@@ -113,6 +113,9 @@ class Bench:
         self.fanout: Dict[str, List[Tuple[int, int]]] = {}
         #: outputs filled in from :data:`CONSTANT_ALIASES` rather than driven
         self.filled_constants: Tuple[str, ...] = ()
+        #: the BENCH text this bench was parsed from, so a fault can be written
+        #: back into file form (`miter.py` needs that to build its two sides)
+        self.text: str = ""
         self._index()
 
     @classmethod
@@ -148,6 +151,7 @@ class Bench:
             filled.append(output)
         bench = cls(inputs, outputs, gates, strict=strict)
         bench.filled_constants = tuple(filled)
+        bench.text = text
         return bench
 
     def _index(self):
@@ -289,9 +293,14 @@ def faulty_bench(text: str, fault: Fault) -> str:
 
     lines = text.splitlines()
     gate_names = set()
+    output_names = set()
     first_gate = None
     for index, raw in enumerate(lines):
-        match = GATE_RX.match(raw.strip())
+        line = raw.strip()
+        if match := OUTPUT_RX.match(line):
+            output_names.add(match["name"])
+            continue
+        match = GATE_RX.match(line)
         if match is None:
             continue
         if first_gate is None:
@@ -308,9 +317,23 @@ def faulty_bench(text: str, fault: Fault) -> str:
     extra = f"{constant} = {'VDD' if fault.value else 'VSS'}()"
 
     replace_driver = fault.pin is None and fault.net in gate_names
+    # A primary input can be listed as a primary output as well. Then the net is
+    # observed directly, and rewriting its consumers changes nothing at that
+    # observation point -- the mutant would look *less* detectable than the
+    # fault is, which is the direction that quietly improves a design's numbers.
+    # BENCH cannot give an input a driver, so the observation point is renamed
+    # and driven by the constant instead. Output order is preserved, which is
+    # what every comparison here uses.
+    observed_input = (fault.pin is None and not replace_driver
+                      and fault.net in output_names)
+    renamed = f"{fault.net}__fault_obs"
     out = []
     for raw in lines:
         line = raw.strip()
+        if observed_input and OUTPUT_RX.match(line) \
+                and OUTPUT_RX.match(line)["name"] == fault.net:
+            out.append(f"OUTPUT({renamed})")
+            continue
         match = GATE_RX.match(line)
         if match is None:
             out.append(raw)
@@ -326,6 +349,8 @@ def faulty_bench(text: str, fault: Fault) -> str:
         elif fault.pin is None and not replace_driver and fault.net in args:
             args = [constant if arg == fault.net else arg for arg in args]
         out.append(f"{name} = {kind}({', '.join(args)})")
+    if observed_input:
+        out.insert(first_gate, f"{renamed} = BUF({constant})")
     if extra is not None:
         out.insert(first_gate, extra)
     return "\n".join(out) + "\n"
@@ -518,54 +543,175 @@ def dominance_collapse(bench: Bench, faults: Sequence[Fault],
     return dropped, violations
 
 
+#: The four things an undetected class can be. ``detected`` is the fifth state,
+#: for the classes the pattern set covers.
+DETECTED = "detected"
+REDUNDANT = "redundant"
+MISSED = "missed"
+UNPROVEN = "unproven"
+
+STATUSES = (DETECTED, REDUNDANT, MISSED, UNPROVEN)
+
+
+@dataclass(frozen=True)
+class FaultClass:
+    """One equivalence class of stuck-at faults, with what is known about it.
+
+    The status is the whole point. ``redundant`` means a checker proved the
+    faulted netlist is equivalent to the good one, so no pattern can detect it.
+    ``missed`` means the fault is detectable and this run has a pattern that
+    does detect it, so the pattern set is what is short. ``unproven`` means
+    something *claimed* detectability and no pattern could be produced, which is
+    neither of those.
+
+    Keeping the class as an object, instead of four running counters, is what
+    lets the dominance denominator be computed over the classes that actually
+    survived collapsing (see :func:`class_report`) and what a per-fault report,
+    an exclusion list and a diagnosis all need anyway.
+    """
+
+    id: str
+    representative: "Fault"
+    members: Tuple["Fault", ...]
+    detection_mask: int
+    status: str = DETECTED
+    witness: Optional[str] = None
+    source: Optional[str] = None
+    dominated_by: Tuple[str, ...] = ()
+    note: Optional[str] = None
+
+    @property
+    def detected(self) -> bool:
+        return bool(self.detection_mask)
+
+
 def class_report(bench: Bench, faults: Sequence[Fault], masks: Sequence[int],
                  classes: Sequence[Sequence[int]], patterns: int,
                  *, redundant: int = 0, missed: int = 0, unproven: int = 0,
                  witness_verified: int = 0, witness_unverified: int = 0,
-                 dominance: Sequence[int] = ()) -> dict:
-    """Coverage over equivalence classes, the way ATPG tools report it.
+                 dominance: Sequence[int] = (),
+                 statuses: Optional[Sequence[str]] = None) -> dict:
+    """Coverage over equivalence classes, as a lower and an upper bound.
 
-    ``redundant`` is how many *undetected classes* were proven redundant with an
-    equivalence check; those leave the denominator, which is what makes this
-    comparable to a "testable coverage" figure. Nothing is removed on the
-    strength of the simulation alone.
+    Three kinds of undetected class are not the same thing, and the report has
+    to keep them apart:
 
-    ``unproven`` is the opposite case, and it exists because an equivalence
-    checker can be wrong in the *other* direction: it can call two netlists
-    different with no pattern that tells them apart. That claim would otherwise
-    count against the design -- an undetectable fault would look like a coverage
-    hole -- so it leaves the denominator too, but it is reported separately and
-    never mixed into ``redundant``, because it is not a proof of anything.
+    ``redundant``
+        proven equivalent to the good netlist, so no pattern can detect it. It
+        leaves the denominator, and that is the *safe* direction only because
+        the proof itself is checked elsewhere.
+    ``missed``
+        detectable, with a pattern in hand. It stays in the denominator: the
+        pattern set is short, and that is the design's problem.
+    ``unproven``
+        something claimed detectability and no pattern could be produced.
+        Nobody knows whether this fault can be detected.
+
+    So the report gives two numbers rather than one:
+
+    * ``coverage_lower = detected / (classes - redundant)`` -- every unproven
+      class counted as if it were detectable, i.e. the pessimistic reading.
+      This is the figure to sign off on.
+    * ``coverage_upper = detected / (classes - redundant - unproven)`` -- what
+      the coverage would be if every unproven class turned out to be redundant.
+      It is a bound for analysis, never a signoff number.
+
+    Dropping ``unproven`` from the only denominator (as an earlier revision did)
+    reports the optimistic bound as if it were the coverage, which is the same
+    mistake the checker makes in the other direction: it lets a tool's guess
+    improve the design's number.
+
+    ``statuses`` is the per-class status, in ``classes`` order; without it the
+    counts are used, which is only meaningful when every undetected class has
+    the same status (the unit tests use it that way).
     """
 
-    dominance = set(dominance)
-    kept = [number for number in range(len(classes)) if number not in dominance]
-    detected = sum(1 for cls in classes if masks[cls[0]])
-    undetected = len(classes) - detected
-    testable = len(classes) - redundant - unproven
+    total = len(classes)
+    if statuses is not None:
+        if len(statuses) != total:
+            raise BenchError(
+                f"{len(statuses)} statuses for {total} classes: the per-class "
+                "report has to cover every class"
+            )
+        by_status = {
+            name: [number for number, value in enumerate(statuses) if value == name]
+            for name in STATUSES
+        }
+    else:
+        by_status = {name: [] for name in STATUSES}
 
-    # after dominance collapsing the denominator is the classes that still have
-    # to be targeted, minus the ones proven redundant among those
-    kept_detected = sum(1 for number in kept if masks[classes[number][0]])
-    kept_redundant = min(redundant, len(kept))
-    kept_testable = len(kept) - kept_redundant - min(unproven, len(kept))
+    detected_ids = {number for number in range(total) if masks[classes[number][0]]}
+    detected = len(detected_ids)
+    undetected = total - detected
+
+    if statuses is None:
+        # counters only: treat them as a block, which is what an older caller
+        # means, and say so by leaving the ids of the classes unknown
+        redundant_ids = set()
+        missed_ids = set()
+        unproven_ids = set()
+        redundant = min(redundant, undetected)
+        missed = min(missed, max(undetected - redundant, 0))
+        unproven = min(unproven, max(undetected - redundant - missed, 0))
+        redundant_count, missed_count, unproven_count = redundant, missed, unproven
+    else:
+        redundant_ids = set(by_status[REDUNDANT])
+        missed_ids = set(by_status[MISSED])
+        unproven_ids = set(by_status[UNPROVEN])
+        redundant_count = len(redundant_ids)
+        missed_count = len(missed_ids)
+        unproven_count = len(unproven_ids)
+        if redundant_count + missed_count + unproven_count != undetected:
+            raise BenchError(
+                f"{redundant_count} redundant + {missed_count} missed + "
+                f"{unproven_count} unproven is not the {undetected} undetected "
+                "classes: every undetected class needs a status"
+            )
+
+    testable_lower = total - redundant_count
+    testable_upper = testable_lower - unproven_count
+    if testable_upper < 0:
+        raise BenchError("more unproven classes than testable ones")
+
+    kept = {number for number in range(total)} - set(dominance)
+    kept_detected = len(kept & detected_ids)
+    # the redundant and unproven classes that survived dominance collapsing, by
+    # id: subtracting the global counts would remove classes that collapsing
+    # already dropped, and would make the denominator too small (that is, the
+    # coverage too good)
+    kept_redundant = len(kept & redundant_ids) if statuses is not None \
+        else min(redundant_count, len(kept))
+    kept_unproven = len(kept & unproven_ids) if statuses is not None \
+        else min(unproven_count, len(kept) - kept_redundant)
+    kept_lower = len(kept) - kept_redundant
+    kept_upper = kept_lower - kept_unproven
+
+    def ratio(numerator: int, denominator: int) -> float:
+        return (100.0 * numerator / denominator) if denominator else 0.0
 
     return {
-        "classes": len(classes),
+        "classes": total,
         "detected_classes": detected,
         "undetected_classes": undetected,
-        "redundant": redundant,
-        "missed": missed,
-        "unproven": unproven,
+        "redundant": redundant_count,
+        "missed": missed_count,
+        "unproven": unproven_count,
         "witness_verified": witness_verified,
         "witness_unverified": witness_unverified,
-        "testable_classes": testable,
-        "testable_coverage": (100.0 * detected / testable) if testable else 0.0,
+        # the pessimistic reading is the one to trust; the other is a bound
+        "testable_classes": testable_lower,
+        "testable_coverage": ratio(detected, testable_lower),
+        "coverage_lower": ratio(detected, testable_lower),
+        "coverage_upper": ratio(detected, testable_upper),
+        "testable_classes_upper": testable_upper,
         "dominance_dropped": len(dominance),
         "dominance_classes": len(kept),
-        "dominance_coverage": (100.0 * kept_detected / kept_testable)
-                              if kept_testable else 0.0,
+        "dominance_coverage": ratio(kept_detected, kept_lower),
+        "dominance_coverage_lower": ratio(kept_detected, kept_lower),
+        "dominance_coverage_upper": ratio(kept_detected, kept_upper),
         "patterns": patterns,
+        "by_status": {name: len(numbers) for name, numbers in by_status.items()}
+                      if statuses is not None else None,
     }
 
 
