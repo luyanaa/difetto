@@ -1,0 +1,493 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The scan architecture: how the scan registers are organised and driven.
+
+Everything downstream of scan insertion needs the same three facts, and they are
+*not* interchangeable:
+
+===============  =========================================================
+logical id       the ATPG-side identity of a state bit; what a pattern says
+instance         the netlist instance name that bit lives in
+chain position   where the bit sits on the physical shift path
+===============  =========================================================
+
+A synthesis-time ATPG run only knows the first two. Placement, stitching and
+`scan_opt` decide the third, and they are free to reorder it without rerunning
+ATPG: the patterns stay valid, only their assembly changes. Keeping the three
+apart is the whole reason this module exists.
+
+It is also where the shift protocol stops being implicit. The old chain YAML was
+a single list read with `lreverse` inside a Tcl script; here the order bits enter
+at `scan_in` and leave at `scan_out` is written down (see :meth:`shift_plan`),
+padding for chains of different lengths is explicit, and a bank-selected
+architecture has to say how the unselected chains are held.
+
+Runs on the standard library alone, so it can be used and tested without the
+plugin's environment.
+"""
+
+import json
+from dataclasses import dataclass, field, replace
+from typing import Dict, List, Optional, Sequence, Tuple
+
+SCHEMA_VERSION = 2
+
+#: how the chains are reached from outside
+ARCH_TYPES = ("parallel", "bank")
+#: how chains from different clocks may be combined
+CLOCK_MIXING = ("no_mix", "clock_mix")
+
+
+class ArchError(ValueError):
+    """A scan architecture that cannot be driven as written."""
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One scan cell: one bit of state, at one place on one chain."""
+
+    logical_id: str
+    instance: str
+    position: int
+    bits: int = 1
+
+    def positions(self) -> Tuple[int, ...]:
+        return tuple(range(self.position, self.position + self.bits))
+
+
+@dataclass(frozen=True)
+class Chain:
+    id: int
+    clock_domain: str
+    shift_clock: str
+    capture_clock: str
+    edge: str
+    scan_in: str
+    scan_out: str
+    cells: Tuple[Cell, ...] = ()
+
+    @property
+    def length(self) -> int:
+        return sum(cell.bits for cell in self.cells)
+
+    def positions(self) -> Dict[int, Cell]:
+        """``{position: cell}`` for every bit position on this chain."""
+
+        table: Dict[int, Cell] = {}
+        for cell in self.cells:
+            for position in cell.positions():
+                if position in table:
+                    raise ArchError(
+                        f"chain {self.id}: positions {table[position].position} and "
+                        f"{cell.position} both come from {cell.instance!r}, and they "
+                        "overlap"
+                    )
+                table[position] = cell
+        return table
+
+    def validate(self):
+        if self.edge not in ("rising", "falling"):
+            raise ArchError(f"chain {self.id}: edge {self.edge!r} is neither rising "
+                            "nor falling")
+        for name in ("clock_domain", "shift_clock", "capture_clock", "scan_in",
+                     "scan_out"):
+            if not getattr(self, name):
+                raise ArchError(f"chain {self.id}: {name} is empty, and every chain "
+                                "needs one to be driven")
+        if not self.cells:
+            raise ArchError(f"chain {self.id}: no cells")
+        positions = sorted(self.positions())
+        if positions != list(range(len(positions))):
+            missing = sorted(set(range(max(positions) + 1)) - set(positions))
+            raise ArchError(
+                f"chain {self.id}: positions are not 0..{len(positions) - 1} "
+                f"(missing {missing[:8]}{'...' if len(missing) > 8 else ''}): a shift "
+                "path has no gaps")
+
+
+@dataclass(frozen=True)
+class Protocol:
+    """How one pattern is applied, independent of how many chains carry it."""
+
+    shift_parallel: bool = True
+    capture_cycles: int = 1
+    max_shift_cycles: int = 0
+
+    def validate(self, chains: Sequence[Chain]):
+        if self.capture_cycles < 1:
+            raise ArchError("capture_cycles has to be at least 1")
+        longest = max((chain.length for chain in chains), default=0)
+        if self.max_shift_cycles and self.max_shift_cycles < longest:
+            raise ArchError(
+                f"max_shift_cycles is {self.max_shift_cycles} but the longest chain "
+                f"is {longest}: the protocol cannot shift a chain it is shorter than")
+
+
+def _v1_instances(chain) -> List[Tuple[str, int]]:
+    """``[(instance name, bits)]`` from one chain of the old YAML.
+
+    Accepts both the marshmallow objects `chain.py` produces inside the flow and
+    the plain dictionaries `yaml.safe_load` produces outside it. The manifest has
+    to be producible in a host-side test run too, where marshmallow is not
+    installed, and a reader that insists on one of the two shapes would make the
+    old file readable only from inside the flow that wrote it.
+    """
+
+    def parts(chain):
+        if isinstance(chain, dict):
+            return chain.get("partitions", ())
+        return chain.partitions
+
+    def lists(partition):
+        if isinstance(partition, dict):
+            return partition.get("scan_lists", ())
+        return partition.scan_lists
+
+    def insts(scan_list):
+        if isinstance(scan_list, dict):
+            return scan_list.get("insts", ())
+        return scan_list.insts
+
+    instances = []
+    for partition in parts(chain):
+        for scan_list in lists(partition):
+            for instance in insts(scan_list):
+                if isinstance(instance, dict):
+                    instances.append((instance["name"], instance.get("bits", 1)))
+                elif isinstance(instance, str):
+                    instances.append((instance, 1))
+                else:
+                    instances.append((instance.name, instance.bits))
+    return instances
+
+
+@dataclass(frozen=True)
+class ChainShift:
+    """One chain's part of one pattern: what goes in, what comes out, when."""
+
+    chain_id: int
+    length: int
+    input_order: Tuple[int, ...]
+    output_order: Tuple[int, ...]
+    padding: int
+    valid: Tuple[int, ...]
+
+    @property
+    def shift_cycles(self) -> int:
+        return self.length + self.padding
+
+
+@dataclass(frozen=True)
+class ShiftPlan:
+    """The whole pattern's shift schedule, chains side by side."""
+
+    shift_cycles: int
+    chains: Tuple[ChainShift, ...]
+    bank: bool = False
+
+    def by_id(self) -> Dict[int, ChainShift]:
+        return {chain.chain_id: chain for chain in self.chains}
+
+
+@dataclass(frozen=True)
+class Architecture:
+    architecture: str = "parallel"
+    scan_enable: str = "scan_enable"
+    test_mode: str = "test_mode"
+    clock_mixing: str = "no_mix"
+    chains: Tuple[Chain, ...] = ()
+    protocol: Protocol = field(default_factory=Protocol)
+    schema_version: int = SCHEMA_VERSION
+
+    # -- construction ------------------------------------------------------
+    @classmethod
+    def from_v1(cls, raw: Sequence, *, clock_domain: str = "sys",
+                shift_clock: str = "scan_clk", capture_clock: str = "sys_clk",
+                edge: str = "rising", names: Optional[Sequence[str]] = None
+                ) -> "Architecture":
+        """The old chain YAML, as an architecture.
+
+        The old format is a list of chains, each a list of partitions of scan
+        lists of instances, and it only ever produced one partition with one scan
+        list (``chain.tcl`` pins ``-max_chains 1``). Nothing in it is a chain
+        position order that anyone wrote down -- the position is the file order --
+        so the manifest records that order explicitly and gives every cell the
+        same logical id it had, since ATPG has no other identity to offer.
+        """
+
+        chains: List[Chain] = []
+        for chain_index, chain in enumerate(raw):
+            cells: List[Cell] = []
+            position = 0
+            for name, bits in _v1_instances(chain):
+                cells.append(Cell(logical_id=name, instance=name,
+                                  position=position, bits=bits))
+                position += bits
+            chains.append(Chain(
+                id=chain_index,
+                clock_domain=clock_domain,
+                shift_clock=shift_clock,
+                capture_clock=capture_clock,
+                edge=edge,
+                scan_in=(names[chain_index] if names
+                         else (f"scan_in_{chain_index}" if len(raw) > 1 else "scan_in")),
+                scan_out=(f"scan_out_{chain_index}" if len(raw) > 1 else "scan_out"),
+                cells=tuple(cells),
+            ))
+        architecture = cls(chains=tuple(chains))
+        architecture.validate()
+        return architecture
+
+    # -- validation --------------------------------------------------------
+    def validate(self):
+        if self.schema_version != SCHEMA_VERSION:
+            raise ArchError(f"schema_version is {self.schema_version}, this reader "
+                            f"speaks {SCHEMA_VERSION}")
+        if self.architecture not in ARCH_TYPES:
+            raise ArchError(f"architecture {self.architecture!r} is not one of "
+                            f"{ARCH_TYPES}")
+        if self.clock_mixing not in CLOCK_MIXING:
+            raise ArchError(f"clock_mixing {self.clock_mixing!r} is not one of "
+                            f"{CLOCK_MIXING}")
+        if not self.chains:
+            raise ArchError("the architecture has no chains")
+        seen_ids = set()
+        for chain in self.chains:
+            if chain.id in seen_ids:
+                raise ArchError(f"two chains share id {chain.id}")
+            seen_ids.add(chain.id)
+            chain.validate()
+        for attribute in ("scan_in", "scan_out"):
+            names = [getattr(chain, attribute) for chain in self.chains]
+            if len(set(names)) != len(names):
+                raise ArchError(f"two chains share a {attribute} pin: {names}")
+        if self.clock_mixing == "no_mix":
+            groups: Dict[Tuple[str, str], List[int]] = {}
+            for chain in self.chains:
+                groups.setdefault((chain.clock_domain, chain.edge), []).append(chain.id)
+            # one chain per group is the only thing `no_mix` promises; a chain
+            # that spans domains is a stitching decision, and the two are combined
+            # here only when the architecture says so
+        self.protocol.validate(self.chains)
+
+    # -- the shift schedule ------------------------------------------------
+    def shift_plan(self) -> ShiftPlan:
+        """Who shifts what, in which order, and how the short chains pad.
+
+        The chain is ``scan_in -> position 0 -> ... -> position n-1 -> scan_out``,
+        so the bit presented *first* at ``scan_in`` ends up at the highest
+        position and the bit that appears *first* at ``scan_out`` is the one that
+        was at the highest position too. Both orders are therefore the reverse of
+        the position order. That used to be an `lreverse` inside a Tcl script;
+        it is written down here, and a test asserts it, because getting it
+        backwards produces patterns that look plausible and test nothing.
+        """
+
+        longest = max(chain.length for chain in self.chains)
+        shifts = []
+        for chain in self.chains:
+            length = chain.length
+            order = tuple(range(length - 1, -1, -1))
+            shifts.append(ChainShift(
+                chain_id=chain.id,
+                length=length,
+                input_order=order,
+                output_order=order,
+                # shorter chains load first and shift their padding out first, so
+                # every chain starts and finishes on the same edge
+                padding=longest - length,
+                valid=order,
+            ))
+        return ShiftPlan(shift_cycles=longest, chains=tuple(shifts),
+                         bank=self.architecture == "bank")
+
+    def chain(self, chain_id: int) -> Chain:
+        for chain in self.chains:
+            if chain.id == chain_id:
+                return chain
+        raise ArchError(f"there is no chain {chain_id} in this architecture")
+
+    # -- serialisation -----------------------------------------------------
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "architecture": self.architecture,
+            "scan_enable": self.scan_enable,
+            "test_mode": self.test_mode,
+            "clock_mixing": self.clock_mixing,
+            "chains": [
+                {
+                    "id": chain.id,
+                    "clock_domain": chain.clock_domain,
+                    "shift_clock": chain.shift_clock,
+                    "capture_clock": chain.capture_clock,
+                    "edge": chain.edge,
+                    "scan_in": chain.scan_in,
+                    "scan_out": chain.scan_out,
+                    "length": chain.length,
+                    "cells": [
+                        {"logical_id": cell.logical_id, "instance": cell.instance,
+                         "position": cell.position, "bits": cell.bits}
+                        for cell in chain.cells
+                    ],
+                }
+                for chain in self.chains
+            ],
+            "protocol": {
+                "shift_parallel": self.protocol.shift_parallel,
+                "capture_cycles": self.protocol.capture_cycles,
+                "max_shift_cycles": self.protocol.max_shift_cycles,
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Architecture":
+        chains = tuple(
+            Chain(
+                id=chain["id"],
+                clock_domain=chain["clock_domain"],
+                shift_clock=chain["shift_clock"],
+                capture_clock=chain["capture_clock"],
+                edge=chain["edge"],
+                scan_in=chain["scan_in"],
+                scan_out=chain["scan_out"],
+                cells=tuple(
+                    Cell(logical_id=cell["logical_id"], instance=cell["instance"],
+                         position=cell["position"], bits=cell.get("bits", 1))
+                    for cell in chain.get("cells", ())
+                ),
+            )
+            for chain in raw["chains"]
+        )
+        protocol = Protocol(**raw.get("protocol", {}))
+        architecture = cls(
+            architecture=raw.get("architecture", "parallel"),
+            scan_enable=raw.get("scan_enable", "scan_enable"),
+            test_mode=raw.get("test_mode", "test_mode"),
+            clock_mixing=raw.get("clock_mixing", "no_mix"),
+            chains=chains,
+            protocol=protocol,
+            schema_version=raw.get("schema_version", SCHEMA_VERSION),
+        )
+        architecture.validate()
+        return architecture
+
+    def save(self, path):
+        with open(path, "w", encoding="utf8") as handle:
+            json.dump(self.to_dict(), handle, indent=2, sort_keys=True)
+            handle.write("\n")
+
+    @classmethod
+    def load(cls, path) -> "Architecture":
+        with open(path, encoding="utf8") as handle:
+            return cls.from_dict(json.load(handle))
+
+    # -- what the SoC has to reserve --------------------------------------
+    def budget(self) -> dict:
+        """The hardware the SoC has to provide, without knowing the final chains.
+
+        LiteX builds the RTL before placement decides how many chains there are,
+        so the SoC cannot depend on the finished manifest. What it *can* reserve
+        is this: the pins, the clocks and the upper bound. If stitching later
+        needs more chains than this says, that is an error to report rather than
+        a test interface to invent.
+        """
+
+        domains = sorted({chain.clock_domain for chain in self.chains})
+        return {
+            "chains": len(self.chains),
+            "scan_in_pins": len(self.chains),
+            "scan_out_pins": len(self.chains),
+            "clock_domains": domains,
+            "shift_clocks": sorted({chain.shift_clock for chain in self.chains}),
+            "longest_chain": max(chain.length for chain in self.chains),
+            "cells": sum(chain.length for chain in self.chains),
+            "bank_selected": self.architecture == "bank",
+        }
+
+
+class ScanExecutor:
+    """A model of the shift protocol, so its rules can be tested without RTL.
+
+    This is not a simulator of the design: it is the state machine the test
+    controller has to implement, written down where it can be checked. It exists
+    because the properties that go wrong quietly are not electrical ones -- they
+    are "did the short chain pad", "did an unselected bank move anyway", "did the
+    unload order match the load order". Those are answerable here, quickly and
+    exactly, before a single VCD is looked at.
+    """
+
+    def __init__(self, architecture: Architecture):
+        self.architecture = architecture
+        architecture.validate()
+        self.plan = architecture.shift_plan()
+        self.contents: Dict[int, List[int]] = {
+            chain.id: [0] * chain.length for chain in architecture.chains}
+        self.selected: List[int] = [chain.id for chain in architecture.chains]
+        self.test_mode = False
+        self.captures = 0
+
+    # -- test mode and bank selection --------------------------------------
+    def enter_test_mode(self):
+        self.test_mode = True
+
+    def exit_test_mode(self):
+        self.test_mode = False
+
+    def select(self, chain_ids: Sequence[int]):
+        if not self.plan.bank and set(chain_ids) != {c.id for c in
+                                                    self.architecture.chains}:
+            raise ArchError(
+                "this architecture is parallel: every chain shifts together, so a "
+                "subset of chains cannot be selected")
+        for chain_id in chain_ids:
+            self.architecture.chain(chain_id)
+        self.selected = list(chain_ids)
+
+    # -- the protocol ------------------------------------------------------
+    def load(self, chain_id: int, bits: Sequence[int]) -> List[int]:
+        """Shift one pattern into a chain and return the bits that fell out.
+
+        Only selected chains shift; the others keep their state, which is what
+        makes a bank-selected architecture safe to drive one bank at a time.
+        """
+
+        if not self.test_mode:
+            raise ArchError("shift without test_mode: the chain is not in test mode")
+        if chain_id not in self.selected:
+            raise ArchError(f"chain {chain_id} is not selected, so it must not shift")
+        shift = self.plan.by_id()[chain_id]
+        chain = self.architecture.chain(chain_id)
+        if len(bits) != chain.length:
+            raise ArchError(
+                f"chain {chain_id} takes {chain.length} bits, got {len(bits)}: the "
+                "pattern and the chain are from different runs")
+        stream = [0] * shift.padding + list(bits)
+        out = []
+        for value in stream:
+            # shift_in -> position 0 -> ... -> position n-1 -> shift_out
+            out.append(self.contents[chain_id][-1])
+            self.contents[chain_id] = [value] + self.contents[chain_id][:-1]
+        return out
+
+    def unload(self, chain_id: int) -> List[int]:
+        """The chain's content, in the order it appears at ``scan_out``."""
+
+        chain = self.architecture.chain(chain_id)
+        order = self.plan.by_id()[chain_id].output_order
+        return [self.contents[chain_id][position] for position in order]
+
+    def capture(self, values: Dict[int, Sequence[int]]):
+        """Capture one cycle's worth of state into the selected chains."""
+
+        if not self.test_mode:
+            raise ArchError("capture without test_mode")
+        for chain_id, content in values.items():
+            if chain_id not in self.selected:
+                raise ArchError(f"chain {chain_id} is not selected, so it must not "
+                                "capture: an unselected bank captures nothing")
+            chain = self.architecture.chain(chain_id)
+            if len(content) != chain.length:
+                raise ArchError(f"chain {chain_id} captures {chain.length} bits, got "
+                                f"{len(content)}")
+            self.contents[chain_id] = list(content)
+        self.captures += 1
