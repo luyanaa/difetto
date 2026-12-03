@@ -9,7 +9,7 @@ from cocotb.clock import Clock
 from cocotb.handle import HierarchyObject
 from cocotb_tools.runner import get_runner
 
-from scan_chain import run_scan
+from scan_chain import ChainPorts, run_scan
 
 __file_dir__ = Path(__file__).absolute().parent
 
@@ -23,11 +23,32 @@ from contract import (
     load,
 )
 from patterns import read_patterns_bin
+from scan_arch import ArchError, PatternSplit, pin_name
+
+
+def chain_pin(pattern: str, chain: dict, role: str) -> str:
+    """The netlist pin for one chain, from the step config.
+
+    The pin pattern is what actually named the ports during stitching, so it wins
+    when the two disagree. The manifest's name is what the architecture would have
+    called them, and a disagreement means the manifest and the SoC were built
+    separately -- worth saying out loud, never worth failing over.
+    """
+
+    formatted = pin_name(pattern, chain["id"])
+    recorded = chain.get(role)
+    if recorded and recorded != formatted:
+        cocotb.log.warning(
+            f"the pattern contract calls chain {chain['id']}'s {role} "
+            f"{recorded!r} and the SoC's pin pattern makes it {formatted!r}: "
+            f"driving {formatted!r}, which is what the netlist has"
+        )
+    return formatted
 
 
 @cocotb.test()
 async def chain_test(dut: HierarchyObject):
-    """Test that the chain is valid"""
+    """Test that the chains are valid"""
 
     batch_from = int(os.environ["BATCH_FROM"])
     batch_to = int(os.environ["BATCH_TO"])
@@ -58,29 +79,49 @@ async def chain_test(dut: HierarchyObject):
         check_batch(
             contract, batch_from=batch_from, batch_to=batch_to
         )
-    except ContractError as error:
+        split = PatternSplit.from_manifest(
+            contract["scan_architecture"], pattern_width=contract["pattern_width"]
+        )
+    except (ContractError, ArchError) as error:
         raise AssertionError(f"pattern contract: {error}") from None
 
     with open(os.environ["CURRENT_MASK"], "rb") as f:
         mask = next(read_patterns_bin(f))
 
-    if len(mask) != contract["chain_length"]:
+    if len(mask) != contract["pattern_width"]:
         raise AssertionError(
-            f"the mask is {len(mask)} bits but the chain is "
-            f"{contract['chain_length']}: the mask is from another chain"
+            f"the mask is {len(mask)} bits but the pattern is "
+            f"{contract['pattern_width']}: the mask is from another assembly"
         )
 
     tm_s = config["DFT_TEST_MODE_WIRE"]
     tck_s = config["DFT_TEST_CLOCK_WIRE"]
-    sci_s = config["DFT_SCAN_IN_PATTERN"].format(0)
-    sco_s = config["DFT_SCAN_OUT_PATTERN"].format(0)
     sce_s = config["DFT_SCAN_ENABLE_PATTERN"].format(0)
 
     tm = getattr(dut, tm_s)
     tck = getattr(dut, tck_s)
-    sci = getattr(dut, sci_s)
-    sco = getattr(dut, sco_s)
     sce = getattr(dut, sce_s)
+
+    ports = []
+    for chain in contract["chains"]:
+        sci_s = chain_pin(config["DFT_SCAN_IN_PATTERN"], chain, "scan_in")
+        sco_s = chain_pin(config["DFT_SCAN_OUT_PATTERN"], chain, "scan_out")
+        ports.append(
+            ChainPorts(
+                chain_id=chain["id"],
+                scan_in=getattr(dut, sci_s),
+                scan_out=getattr(dut, sco_s),
+                # no_mix keeps a chain inside one edge; which one is recorded,
+                # because driving a negative-edge chain on the rising edge
+                # returns the neighbouring state rather than an error
+                edge=chain.get("edge", "rising"),
+            )
+        )
+    cocotb.log.info(
+        f"driving {len(ports)} scan chain(s), "
+        f"{contract['shift_cycles']} shift cycles each, "
+        f"{contract['pattern_width']} bits per pattern"
+    )
 
     test_clock = Clock(tck, 10, unit="us")
 
@@ -118,10 +159,10 @@ async def chain_test(dut: HierarchyObject):
             tv, au = pair
             try:
                 check_patterns(
-                    contract, [tv], width_key="chain_length", what="test vector"
+                    contract, [tv], width_key="pattern_width", what="test vector"
                 )
                 check_patterns(
-                    contract, [au], width_key="chain_length", what="golden output"
+                    contract, [au], width_key="pattern_width", what="golden output"
                 )
             except ContractError as error:
                 raise AssertionError(f"pattern contract: {error}") from None
@@ -134,8 +175,8 @@ async def chain_test(dut: HierarchyObject):
                     tck,
                     tm,
                     sce,
-                    sci,
-                    sco,
+                    ports,
+                    split,
                     tv,
                     au,
                     mask,

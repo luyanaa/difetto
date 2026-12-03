@@ -3,18 +3,25 @@
 
 ``assemble.py`` rewrites the ATPG patterns -- which are in the cutaway
 netlist's port order -- into chain order. Everything in that rewrite is
-positional: a bit means what it means because of its index in
-``chain.partitions[0].scan_lists[0].insts`` and because of a ``zip()`` over a
-list of names. Nothing inside the resulting file says which netlist, which
-chain YAML or which bit order it came from, so a stale file, a file from
-another branch of the flow, or a file that lost its last few patterns reads
-exactly like a good one -- and the comparison in ``run_tvs.py`` then quietly
-tests fewer patterns than ATPG generated, which is a pass that means nothing.
+positional: a bit means what it means because of its index in the chain
+architecture and because of a ``zip()`` over a list of names. Nothing inside the
+resulting file says which netlist, which architecture or which bit order it came
+from, so a stale file, a file from another branch of the flow, or a file that
+lost its last few patterns reads exactly like a good one -- and the comparison in
+``run_tvs.py`` then quietly tests fewer patterns than ATPG generated, which is a
+pass that means nothing.
 
 This module is the sidecar that closes that hole: a JSON file written next to
 the patterns, holding the digests of every artifact the patterns were derived
-from and every artifact they were written to, plus the widths and the count.
-``run_tvs.py`` checks it before it touches the DUT.
+from and every artifact they were written to, plus the widths, the chain
+geometry and the count. ``run_tvs.py`` checks it before it touches the DUT.
+
+Schema 2 is the multi-chain shape: a pattern is no longer one chain's worth of
+bits but the chains side by side, and each chain has its own length and padding.
+The padding is recorded rather than recomputed because it is what turns a chain
+length into a shift schedule, and a reader that guessed it would shift two chains
+of different lengths by the same number of cycles and compare bits that never met
+each other.
 
 It is deliberately import-free (standard library only) so it can be imported
 and unit-tested without the plugin's nix environment -- the checks below are
@@ -28,7 +35,7 @@ from pathlib import Path
 
 #: Bumped when the meaning of a field changes. A contract from an older schema
 #: is refused rather than guessed at.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: The fault model the patterns were generated for. Reported, not verified:
 #: `quaigh atpg` only does stuck-at today, and this field exists so a contract
@@ -38,6 +45,11 @@ FAULT_MODEL = "stuck-at"
 #: What a pattern string's position means: position 0 is the first name in the
 #: cutaway's port order, which is that port's MSB (``nl2bench --msb-first``).
 BIT_ORDER = "msb-first"
+
+#: How the chains are reached from outside. Recorded because a bank-selected
+#: architecture is driven one bank at a time, and an executor that shifted every
+#: chain at once would report a failure that is really a protocol mismatch.
+ARCHITECTURES = ("parallel", "bank")
 
 _CHUNK = 1 << 20
 
@@ -71,46 +83,113 @@ _REQUIRED = (
     "design",
     "fault_model",
     "bit_order",
+    "architecture",
     "pattern_count",
+    "pattern_width",
     "input_width",
     "output_width",
-    "chain_name",
-    "chain_length",
+    "shift_cycles",
+    "chains",
     "inputs",
     "outputs",
 )
+
+_CHAIN_REQUIRED = ("id", "length", "padding", "scan_in", "scan_out")
+
+
+def _chain_geometry(chains):
+    """Normalise and check the chain list, returning ``(chains, width, cycles)``."""
+
+    if not chains:
+        raise ContractError("a pattern contract needs at least one chain")
+    normalised = []
+    seen = set()
+    for chain in chains:
+        missing = [key for key in _CHAIN_REQUIRED if key not in chain]
+        if missing:
+            raise ContractError(
+                f"chain {chain.get('id')!r} is missing {', '.join(missing)}")
+        chain_id = chain["id"]
+        if chain_id in seen:
+            raise ContractError(f"two chains share id {chain_id}")
+        seen.add(chain_id)
+        length, padding = chain["length"], chain["padding"]
+        for name, value in (("length", length), ("padding", padding)):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ContractError(f"chain {chain_id} has a non-integer {name}: "
+                                    f"{value!r}")
+        if length <= 0:
+            raise ContractError(f"chain {chain_id} is {length} bits long")
+        if padding < 0:
+            raise ContractError(f"chain {chain_id} pads by {padding} bits")
+        edge = chain.get("edge", "rising")
+        if edge not in ("rising", "falling"):
+            raise ContractError(f"chain {chain_id} shifts on {edge!r}, which is not "
+                                "an edge")
+        # recorded, not derived: the executor has to pick an edge per chain, and a
+        # negative-edge chain driven on the rising one returns the wrong state
+        # without failing
+        normalised.append({**{key: chain[key] for key in _CHAIN_REQUIRED},
+                           "edge": edge})
+    width = sum(chain["length"] for chain in normalised)
+    cycles = max(chain["length"] for chain in normalised)
+    for chain in normalised:
+        # padding is what makes every chain finish on the same edge; computed by
+        # the plan, recorded here, and refused if it belongs to a different plan
+        if chain["length"] + chain["padding"] != cycles:
+            raise ContractError(
+                f"chain {chain['id']} is {chain['length']} bits with "
+                f"{chain['padding']} of padding, which shifts in "
+                f"{chain['length'] + chain['padding']} cycles while the longest "
+                f"chain needs {cycles}: the padding is from another run")
+    return normalised, width, cycles
 
 
 def build(
     *,
     design,
-    chain_name,
-    chain_length,
+    chains,
     pattern_count,
     input_width,
     output_width,
     inputs,
     outputs,
+    architecture="parallel",
 ):
     """Assemble a contract.
 
-    ``inputs`` and ``outputs`` are ``{role: path}``; every file is digested
-    here, so a caller cannot record a digest it did not compute.
+    ``chains`` is the per-chain geometry in packed order; ``inputs`` and
+    ``outputs`` are ``{role: path}``. Every file is digested here, so a caller
+    cannot record a digest it did not compute.
     """
 
-    return {
+    chains, pattern_width, shift_cycles = _chain_geometry(chains)
+    geometry = {
+        "scan_architecture": {
+            "type": architecture,
+            "chains": chains,
+            "packed_order": [chain["id"] for chain in chains],
+            "shift_cycles": shift_cycles,
+            "pattern_width": pattern_width,
+        }
+    }
+    contract = {
         "schema_version": SCHEMA_VERSION,
         "design": design,
         "fault_model": FAULT_MODEL,
         "bit_order": BIT_ORDER,
+        "architecture": architecture,
         "pattern_count": pattern_count,
+        "pattern_width": pattern_width,
         "input_width": input_width,
         "output_width": output_width,
-        "chain_name": chain_name,
-        "chain_length": chain_length,
+        "shift_cycles": shift_cycles,
+        "chains": chains,
         "inputs": {role: _artifact(path) for role, path in inputs.items()},
         "outputs": {role: _artifact(path) for role, path in outputs.items()},
+        **geometry,
     }
+    return contract
 
 
 def save(path, contract):
@@ -159,9 +238,51 @@ def check_shape(contract):
         raise ContractError(
             f"pattern bit order {contract['bit_order']} is not {BIT_ORDER}"
         )
-    for key in ("pattern_count", "input_width", "output_width", "chain_length"):
+    if contract["architecture"] not in ARCHITECTURES:
+        raise ContractError(
+            f"scan architecture {contract['architecture']!r} is not one of "
+            f"{ARCHITECTURES}"
+        )
+    chains, width, cycles = _chain_geometry(contract["chains"])
+    if contract["pattern_width"] != width:
+        raise ContractError(
+            f"pattern_width is {contract['pattern_width']} but the chains hold "
+            f"{width}: the width and the chains are from different runs"
+        )
+    if contract["shift_cycles"] != cycles:
+        raise ContractError(
+            f"shift_cycles is {contract['shift_cycles']} but the longest chain is "
+            f"{cycles}: the shift plan and the chains are from different runs"
+        )
+    recorded = contract.get("scan_architecture")
+    if recorded is not None:
+        # the geometry is written twice: once for a reader that only wants widths,
+        # once in the block an executor reconstructs its plan from. Two copies that
+        # can drift are worse than one, so they are compared here
+        if recorded.get("packed_order") != [chain["id"] for chain in chains]:
+            raise ContractError(
+                "the scan architecture block packs the chains in a different order "
+                "than the contract lists them"
+            )
+        blocks = [{"id": chain["id"], "length": chain["length"],
+                   "padding": chain["padding"]}
+                  for chain in recorded.get("chains", ())]
+        wanted = [{"id": chain["id"], "length": chain["length"],
+                   "padding": chain["padding"]} for chain in chains]
+        if blocks != wanted:
+            raise ContractError(
+                f"the scan architecture block describes {blocks} and the contract "
+                f"records {wanted}: the two halves of the contract disagree"
+            )
+    for key in ("pattern_count", "input_width", "output_width"):
         if not isinstance(contract[key], int) or contract[key] <= 0:
             raise ContractError(f"pattern contract has a bad {key}: {contract[key]!r}")
+
+
+def chains_by_id(contract):
+    """``{chain id: geometry}``, in packed order."""
+
+    return {chain["id"]: chain for chain in contract["chains"]}
 
 
 def check_files(contract, paths, *, groups=("inputs", "outputs")):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Mohamed Gaber
+import os
 import re
 import sys
 import json
@@ -87,6 +88,19 @@ def _resolve(names, locations, what):
     return resolved
 
 
+def _partial(path):
+    """A write-then-rename target, so a half-written artifact never looks final.
+
+    Assembly checks widths and counts while it writes. A failure halfway used to
+    leave a truncated ``.tvs`` behind under its final name, which the next step
+    would happily read as the real thing. The partial name is not something any
+    consumer asks for, so an aborted assembly leaves nothing importable.
+    """
+
+    path = Path(path)
+    return path.with_name(path.name + ".partial")
+
+
 @click.command()
 @click.option("--tvs-out", type=click.Path(exists=False, dir_okay=False), required=True)
 @click.option("--au-out", type=click.Path(exists=False, dir_okay=False), required=True)
@@ -149,9 +163,8 @@ def assemble(
     except ArchError as error:
         raise click.ClickException(str(error)) from None
 
-    chain_ids = layout.chain_ids
-    chain_length = layout.width
-    if chain_length == 0:
+    pattern_width = layout.width
+    if pattern_width == 0:
         raise click.ClickException(
             "the scan chain is empty: there is nothing to assemble patterns for")
 
@@ -184,7 +197,7 @@ def assemble(
 
     # every name is resolved before a single pattern is written: a name without
     # a position is a flow bug, and it must not leave half an artifact behind
-    locations = _locations(chain)
+    locations = _locations(architecture)
     tv_assembly_locations = _resolve(name_by_tv_location, locations, "test vector")
     au_assembly_locations = _resolve(name_by_au_location, locations, "golden output")
 
@@ -198,55 +211,65 @@ def assemble(
     tv_width = len(tv_assembly_locations)
     au_width = len(au_assembly_locations)
 
+    outputs = {"tvs": Path(tvs_out), "au": Path(au_out), "mask": Path(mask_out)}
+    partials = {role: _partial(path) for role, path in outputs.items()}
+
     patterns_written = 0
-    with (
-        open(
-            raw_tvs,
-            encoding="utf8",
-        ) as tv_in_f,
-        open(tvs_out, "wb") as tv_out_f,
-    ):
-        for index, tv in enumerate(read_patterns_text(tv_in_f), start=1):
-            if len(tv) != tv_width:
-                raise click.ClickException(
-                    f"test vector {index} has {len(tv)} bits, the cutaway netlist "
-                    f"has {tv_width} inputs: the patterns do not belong to this "
-                    "netlist"
-                )
-            assembled = layout.empty()
-            for value, (chain_id, position) in zip(tv, tv_assembly_locations,
-                                                   strict=True):
-                assembled[chain_id][position] = value
-            write_pattern_bin(tv_out_f, packed(assembled))
-            patterns_written += 1
-
     golden_written = 0
-    with (
-        open(
-            raw_au,
-            encoding="utf8",
-        ) as au_in_f,
-        open(au_out, "wb") as au_out_f,
-    ):
-        for index, au in enumerate(read_patterns_text(au_in_f), start=1):
-            if len(au) != au_width:
-                raise click.ClickException(
-                    f"golden output {index} has {len(au)} bits, the cutaway netlist "
-                    f"has {au_width} outputs: the patterns do not belong to this "
-                    "netlist"
-                )
-            assembled = layout.empty()
-            for value, (chain_id, position) in zip(au, au_assembly_locations,
-                                                   strict=True):
-                assembled[chain_id][position] = value
-            write_pattern_bin(au_out_f, packed(assembled))
-            golden_written += 1
+    try:
+        with (
+            open(
+                raw_tvs,
+                encoding="utf8",
+            ) as tv_in_f,
+            open(partials["tvs"], "wb") as tv_out_f,
+        ):
+            for index, tv in enumerate(read_patterns_text(tv_in_f), start=1):
+                if len(tv) != tv_width:
+                    raise click.ClickException(
+                        f"test vector {index} has {len(tv)} bits, the cutaway netlist "
+                        f"has {tv_width} inputs: the patterns do not belong to this "
+                        "netlist"
+                    )
+                assembled = layout.empty()
+                for value, (chain_id, position) in zip(tv, tv_assembly_locations,
+                                                       strict=True):
+                    assembled[chain_id][position] = value
+                write_pattern_bin(tv_out_f, packed(assembled))
+                patterns_written += 1
 
-    with open(
-        mask_out,
-        "wb",
-    ) as mask_out_f:
-        write_pattern_bin(mask_out_f, packed(mask))
+        with (
+            open(
+                raw_au,
+                encoding="utf8",
+            ) as au_in_f,
+            open(partials["au"], "wb") as au_out_f,
+        ):
+            for index, au in enumerate(read_patterns_text(au_in_f), start=1):
+                if len(au) != au_width:
+                    raise click.ClickException(
+                        f"golden output {index} has {len(au)} bits, the cutaway netlist "
+                        f"has {au_width} outputs: the patterns do not belong to this "
+                        "netlist"
+                    )
+                assembled = layout.empty()
+                for value, (chain_id, position) in zip(au, au_assembly_locations,
+                                                       strict=True):
+                    assembled[chain_id][position] = value
+                write_pattern_bin(au_out_f, packed(assembled))
+                golden_written += 1
+
+        with open(partials["mask"], "wb") as mask_out_f:
+            write_pattern_bin(mask_out_f, packed(mask))
+    except BaseException:
+        for partial in partials.values():
+            partial.unlink(missing_ok=True)
+        raise
+
+    # all three streams are complete and self-consistent: only now do they get
+    # the names a consumer asks for, because the contract below digests those
+    for role, path in outputs.items():
+        os.replace(partials[role], path)
 
     contract_inputs = {
         "cut_netlist": input,
@@ -262,33 +285,31 @@ def assemble(
         contract_inputs["technology"] = tech
 
     try:
+        plan = architecture.shift_plan()
         contract = build(
             design=config["DESIGN_NAME"],
-            chain_name="+".join(str(chain_id) for chain_id in chain_ids),
-            chain_length=chain_length,
-            pattern_count=patterns_written,
-            input_width=tv_width,
-            output_width=au_width,
-            inputs=contract_inputs,
-            outputs={"tvs": tvs_out, "au": au_out, "mask": mask_out},
-        )
-        check_counts(contract, patterns=patterns_written, golden=golden_written)
-        plan = architecture.shift_plan()
-        contract["scan_architecture"] = {
-            "type": architecture.architecture,
-            "chains": [
+            # geometry in packed order: which chain, how long, how much padding
+            # makes it finish on the same edge as the longest one, and which pins
+            # drive it. The executor needs all four and can verify none of them.
+            chains=[
                 {
                     "id": chain.id,
                     "length": chain.length,
                     "padding": plan.by_id()[chain.id].padding,
                     "scan_in": chain.scan_in,
                     "scan_out": chain.scan_out,
+                    "edge": chain.edge,
                 }
                 for chain in architecture.chains
             ],
-            "packed_order": chain_ids,
-            "shift_cycles": plan.shift_cycles,
-        }
+            architecture=architecture.architecture,
+            pattern_count=patterns_written,
+            input_width=tv_width,
+            output_width=au_width,
+            inputs=contract_inputs,
+            outputs={role: str(path) for role, path in outputs.items()},
+        )
+        check_counts(contract, patterns=patterns_written, golden=golden_written)
         save(contract_out, contract)
     except ContractError as error:
         raise click.ClickException(str(error)) from None

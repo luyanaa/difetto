@@ -218,6 +218,20 @@ def _v1_instances(chain) -> List[Tuple[str, int]]:
     return instances
 
 
+def shift_order(length: int) -> Tuple[int, ...]:
+    """The positions a chain passes through, in the order the bits arrive.
+
+    ``scan_in -> position 0 -> ... -> position n-1 -> scan_out`` means the bit
+    presented *first* at ``scan_in`` ends up at the highest position, and the bit
+    that appears *first* at ``scan_out`` was the one at the highest position too.
+    Both orders are therefore the reverse of the position order -- the one thing
+    about a scan chain that is silently wrong when it is wrong, because a reversed
+    pattern still shifts, still captures and still compares.
+    """
+
+    return tuple(range(length - 1, -1, -1))
+
+
 @dataclass(frozen=True)
 class ChainShift:
     """One chain's part of one pattern: what goes in, what comes out, when."""
@@ -345,7 +359,7 @@ class Architecture:
         shifts = []
         for chain in self.chains:
             length = chain.length
-            order = tuple(range(length - 1, -1, -1))
+            order = shift_order(length)
             shifts.append(ChainShift(
                 chain_id=chain.id,
                 length=length,
@@ -533,6 +547,185 @@ class PatternLayout:
         return vectors
 
 
+def pin_name(pattern: str, chain_id: int) -> str:
+    """The netlist pin for one chain, from a step's pin pattern.
+
+    ``DFT_SCAN_IN_PATTERN`` and its neighbours may carry one pair of braces, filled
+    with the chain number; a single-chain run usually has none, and then the one
+    chain is the pin. Formatting is not `str.format` on a name that happens to
+    contain braces, which is why this is a function and not an f-string in three
+    places.
+    """
+
+    return pattern.format(chain_id) if "{}" in pattern else pattern
+
+
+@dataclass(frozen=True)
+class PatternSplit:
+    """One packed pattern, cut into chains, and the executor's two directions.
+
+    The assembler writes the chains one after another with their bits in
+    *position* order (:meth:`PatternLayout.packed`). An executor holds one vector
+    per chain, shifts it in, and receives it *out* of the chain in shift order,
+    which is reversed. Both directions are written down here, so the assembler,
+    the cocotb executor and the tests cannot disagree about which end of the chain
+    bit 0 of a file is -- and so what a reader needs can be reconstructed from a
+    pattern contract alone, without the cells.
+
+    This is the contract-shaped view of the architecture: it needs nothing but the
+    per-chain ``id``, ``length`` and ``padding``, which is exactly what a consumer
+    that only has the pattern files is allowed to see.
+    """
+
+    chain_ids: Tuple[int, ...]
+    lengths: Dict[int, int]
+    paddings: Dict[int, int]
+    shift_cycles: int
+
+    @classmethod
+    def from_manifest(cls, raw: dict, *, pattern_width: Optional[int] = None
+                      ) -> "PatternSplit":
+        """The ``scan_architecture`` block of a pattern contract."""
+
+        try:
+            chains = raw["chains"]
+        except (KeyError, TypeError):
+            raise ArchError(
+                "the scan architecture block has no chains: a pattern assembled "
+                "for one chain cannot be unpacked for another") from None
+        chain_ids, lengths, paddings = [], {}, {}
+        for chain in chains:
+            chain_id = chain["id"]
+            if chain_id in lengths:
+                raise ArchError(f"two chains share id {chain_id}")
+            chain_ids.append(chain_id)
+            lengths[chain_id] = int(chain["length"])
+            paddings[chain_id] = int(chain.get("padding", 0))
+        if not chain_ids:
+            raise ArchError("the scan architecture block lists no chains")
+        shift_cycles = max(lengths.values())
+        split = cls(tuple(chain_ids), lengths, paddings, shift_cycles)
+        split.validate(pattern_width)
+        return split
+
+    @classmethod
+    def from_architecture(cls, architecture: "Architecture") -> "PatternSplit":
+        plan = architecture.shift_plan()
+        return cls(
+            chain_ids=tuple(chain.id for chain in architecture.chains),
+            lengths={chain.id: chain.length for chain in architecture.chains},
+            paddings={shift.chain_id: shift.padding for shift in plan.chains},
+            shift_cycles=plan.shift_cycles,
+        )
+
+    # -- the invariants a packed pattern depends on ------------------------
+    @property
+    def width(self) -> int:
+        return sum(self.lengths[chain_id] for chain_id in self.chain_ids)
+
+    def validate(self, pattern_width: Optional[int] = None):
+        for chain_id in self.chain_ids:
+            length = self.lengths[chain_id]
+            padding = self.paddings[chain_id]
+            if length <= 0:
+                raise ArchError(f"chain {chain_id} is {length} bits long")
+            if padding < 0:
+                raise ArchError(f"chain {chain_id} pads by {padding} bits")
+            if length + padding != self.shift_cycles:
+                raise ArchError(
+                    f"chain {chain_id} is {length} bits with {padding} of padding, "
+                    f"which shifts in {length + padding} cycles while the plan shifts "
+                    f"{self.shift_cycles}: the chain and the plan are from different "
+                    "runs")
+        if pattern_width is not None and pattern_width != self.width:
+            raise ArchError(
+                f"a pattern is {pattern_width} bits and the chains hold "
+                f"{self.width}: the pattern and the architecture are from different "
+                "runs")
+
+    # -- packed <-> per-chain ---------------------------------------------
+    def split(self, bits: Sequence[int]) -> Dict[int, List[int]]:
+        """``{chain id: bits in position order}`` for one packed pattern."""
+
+        if len(bits) != self.width:
+            raise ArchError(
+                f"a pattern is {self.width} bits, got {len(bits)}: the pattern and "
+                "the chains are from different runs")
+        vectors, offset = {}, 0
+        for chain_id in self.chain_ids:
+            length = self.lengths[chain_id]
+            vectors[chain_id] = list(bits[offset:offset + length])
+            offset += length
+        return vectors
+
+    def join(self, vectors: Dict[int, Sequence[int]]) -> List[int]:
+        """The inverse: one packed pattern, chains one after another."""
+
+        out: List[int] = []
+        for chain_id in self.chain_ids:
+            vector = vectors[chain_id]
+            if len(vector) != self.lengths[chain_id]:
+                raise ArchError(
+                    f"chain {chain_id} is {self.lengths[chain_id]} bits and the "
+                    f"vector is {len(vector)}: they are from different runs")
+            out.extend(vector)
+        return out
+
+    def load_stream(self, chain_id: int, bits: Sequence[int]) -> List[int]:
+        """What to present at ``scan_in``, cycle by cycle.
+
+        Two things happen here, and neither is optional:
+
+        * the bits go out in the reverse of the order the file packs them, because
+          the bit for position 0 is the one nearest ``scan_in`` and therefore the
+          one that has to arrive last;
+        * a shorter chain pads *first*, so that every chain starts and finishes on
+          the same edge.
+        """
+
+        length = self.lengths[chain_id]
+        if len(bits) != length:
+            raise ArchError(f"chain {chain_id} takes {length} bits, got {len(bits)}")
+        return [0] * self.paddings[chain_id] + [bits[position]
+                                              for position in shift_order(length)]
+
+    def place_samples(self, chain_id: int, samples: Sequence[int]) -> List[int]:
+        """Bits *out* of a chain, put back into position order.
+
+        ``samples[k]`` left the chain at shift ``k``, having been at position
+        ``shift_order(length)[k]`` -- the reverse of the order the file packs them
+        in. A padded chain is sampled for ``shift_cycles`` shift steps, of which
+        only the first ``length`` carry state: the rest are the padding going out
+        the far end, so they are not part of the answer.
+        """
+
+        length = self.lengths[chain_id]
+        if len(samples) < length:
+            raise ArchError(
+                f"chain {chain_id} is {length} bits and {len(samples)} were "
+                "sampled: the unload was cut short")
+        samples = samples[:length]
+        order = shift_order(length)
+        out = [0] * len(samples)
+        for index, position in enumerate(order):
+            out[position] = samples[index]
+        return out
+
+    def to_dict(self) -> dict:
+        """The block as it appears in a pattern contract."""
+
+        return {
+            "chains": [
+                {"id": chain_id, "length": self.lengths[chain_id],
+                 "padding": self.paddings[chain_id]}
+                for chain_id in self.chain_ids
+            ],
+            "packed_order": list(self.chain_ids),
+            "shift_cycles": self.shift_cycles,
+            "pattern_width": self.width,
+        }
+
+
 class ScanExecutor:
     """A model of the shift protocol, so its rules can be tested without RTL.
 
@@ -572,8 +765,14 @@ class ScanExecutor:
         self.selected = list(chain_ids)
 
     # -- the protocol ------------------------------------------------------
-    def load(self, chain_id: int, bits: Sequence[int]) -> List[int]:
+    def load(self, chain_id: int, stream: Sequence[int]) -> List[int]:
         """Shift one pattern into a chain and return the bits that fell out.
+
+        ``stream`` is the state as it is presented at ``scan_in``, i.e. the last
+        ``length`` cycles of the shift, in the order they arrive -- not the order
+        the file packs them in, which is the reverse of it because position 0 is
+        the cell nearest ``scan_in``. ``PatternSplit.load_stream`` produces the
+        whole stream: this model prepends the padding itself.
 
         Only selected chains shift; the others keep their state, which is what
         makes a bank-selected architecture safe to drive one bank at a time.
@@ -585,11 +784,11 @@ class ScanExecutor:
             raise ArchError(f"chain {chain_id} is not selected, so it must not shift")
         shift = self.plan.by_id()[chain_id]
         chain = self.architecture.chain(chain_id)
-        if len(bits) != chain.length:
+        if len(stream) != chain.length:
             raise ArchError(
-                f"chain {chain_id} takes {chain.length} bits, got {len(bits)}: the "
+                f"chain {chain_id} takes {chain.length} bits, got {len(stream)}: the "
                 "pattern and the chain are from different runs")
-        stream = [0] * shift.padding + list(bits)
+        stream = [0] * shift.padding + list(stream)
         out = []
         for value in stream:
             # shift_in -> position 0 -> ... -> position n-1 -> shift_out
