@@ -19,14 +19,31 @@ from contract import ContractError, build, check_counts, save
 from patterns import read_patterns_text, write_pattern_bin
 from scan_arch import Architecture, ArchError, PatternLayout
 
+#: A boundary-scan store flop, however the producer spelled it.
+#:
+#: Which spelling arrives is a property of the producer, not of the design:
+#: OpenROAD keeps the hierarchy, so the instance is
+#: ``a.ibsr/rising.bits\[0\]._store_`` (yosys' escaped brackets, ``/`` between the
+#: levels), while a producer that flattened the netlist first gets
+#: ``a.ibsr.rising.bits[0]._store_`` from the same cell.  Both name the same bit
+#: of the same pin, so both are accepted: refusing one of them would reject a
+#: chain that is correct.
 BSR_RX = re.compile(
-    r"^(?P<name>[\w]+)\.(?P<io>[io])bsr\/(?P<edge>rising|falling)\.bits\\\[(?P<bit>\d+)\\\]\._store_"
+    r"^(?P<name>[\w]+)\.(?P<io>[io])bsr[/.](?P<edge>rising|falling)\.bits\\?\[(?P<bit>\d+)\]\._store_"
 )
-VERILOG_ESCAPE_RX = re.compile(r"([\[\]])")
+VERILOG_ESCAPE_RX = re.compile(r"\\([\[\]])")
 
 
-def _escape(name):
-    return VERILOG_ESCAPE_RX.sub(r"\\\1", name)
+def _plain(name):
+    """The name with yosys' bracket escapes removed.
+
+    Yosys spells ``a[0]`` as ``a\[0\]`` in ``IdString::str()``, while the cutaway
+    netlist it writes carries the unescaped form in its port list.  Comparing the
+    two without normalising them first is how a chain and a cutaway that agree
+    perfectly end up looking like they came from different runs.
+    """
+
+    return VERILOG_ESCAPE_RX.sub(r"\1", name)
 
 
 def _locations(architecture):
@@ -47,17 +64,21 @@ def _locations(architecture):
     locations = {}
     for chain in architecture.chains:
         for cell in chain.cells:
-            if match := BSR_RX.match(cell.instance):
-                base = f"{match.group('name')}\\[{match.group('bit')}\\]"
-            else:
-                base = cell.instance
-            keys = [base]
+            instance = _plain(cell.instance)
+            boundary = BSR_RX.match(instance)
+            base = (f"{boundary.group('name')}[{boundary.group('bit')}]"
+                    if boundary else instance)
+            named = [(base, cell.position)]
             if cell.bits > 1:
-                keys += [f"{base}[{bit}]" for bit in range(cell.bits)]
-            for offset, key in enumerate(keys):
-                position = (cell.position + offset if offset < cell.bits
-                            else cell.position)
-                if key in locations:
+                named += [(f"{base}[{bit}]", cell.position + bit)
+                          for bit in range(cell.bits)]
+            if boundary:
+                # a boundary-scan cell is a cut flop too -- `sdff_cut` exposes it
+                # as `<instance>.q` / `.d` like any other -- so the instance is
+                # the same position under a second name
+                named.append((instance, cell.position))
+            for key, position in named:
+                if key in locations and locations[key] != (chain.id, position):
                     raise click.ClickException(
                         f"{key!r} is at {locations[key]} and at "
                         f"{(chain.id, position)}: the architecture lists it twice"
@@ -72,7 +93,7 @@ def _resolve(names, locations, what):
     resolved = []
     missing = []
     for name in names:
-        key = _escape(name)
+        key = _plain(name)
         if key not in locations:
             missing.append(name)
             continue
