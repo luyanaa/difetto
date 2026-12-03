@@ -14,9 +14,9 @@ __file_dir__ = Path(__file__).absolute().parent
 
 sys.path.append(str(__file_dir__.parent / "common"))
 
-from chain import load_chains
 from contract import ContractError, build, check_counts, save
 from patterns import read_patterns_text, write_pattern_bin
+from scan_arch import Architecture, ArchError, PatternLayout
 
 BSR_RX = re.compile(
     r"^(?P<name>[\w]+)\.(?P<io>[io])bsr\/(?P<edge>rising|falling)\.bits\\\[(?P<bit>\d+)\\\]\._store_"
@@ -28,28 +28,40 @@ def _escape(name):
     return VERILOG_ESCAPE_RX.sub(r"\\\1", name)
 
 
-def _locations(chain):
-    """``{escaped name: position}`` for the whole chain, refusing duplicates.
+def _locations(architecture):
+    """``{escaped name: (chain id, position)}`` for the whole architecture.
 
     Two entries with the same key would silently overwrite each other, and the
     surviving position would then own the bits the *first* one was supposed to
     carry -- every bit after it shifts meaning with nothing in the file to show
     it. A boundary scan register is keyed by the pin bit it carries, which is
     the name the cutaway netlist knows it by.
+
+    A cell wider than one bit owns its ``bits`` positions, and the netlist names
+    those bits individually (``name[0]``, ``name[1]``...), so each of them gets
+    an entry of its own. The plain name keeps pointing at the cell's first
+    position, which is what the single-bit cells have always meant.
     """
 
     locations = {}
-    for loc, instance in enumerate(chain.partitions[0].scan_lists[0].insts):
-        if match := BSR_RX.match(instance.name):
-            key = f"{match.group('name')}\\[{match.group('bit')}\\]"
-        else:
-            key = instance.name
-        if key in locations:
-            raise click.ClickException(
-                f"scan chain positions {locations[key]} and {loc} are both named "
-                f"{key!r}: the chain YAML lists one of them twice"
-            )
-        locations[key] = loc
+    for chain in architecture.chains:
+        for cell in chain.cells:
+            if match := BSR_RX.match(cell.instance):
+                base = f"{match.group('name')}\\[{match.group('bit')}\\]"
+            else:
+                base = cell.instance
+            keys = [base]
+            if cell.bits > 1:
+                keys += [f"{base}[{bit}]" for bit in range(cell.bits)]
+            for offset, key in enumerate(keys):
+                position = (cell.position + offset if offset < cell.bits
+                            else cell.position)
+                if key in locations:
+                    raise click.ClickException(
+                        f"{key!r} is at {locations[key]} and at "
+                        f"{(chain.id, position)}: the architecture lists it twice"
+                    )
+                locations[key] = (chain.id, position)
     return locations
 
 
@@ -89,6 +101,13 @@ def _resolve(names, locations, what):
 @click.option(
     "--chain-yml", type=click.Path(exists=True, dir_okay=False), required=True
 )
+@click.option(
+    "--scan-architecture",
+    type=click.Path(exists=True, dir_okay=False),
+    required=False,
+    help="the schema v2 scan architecture manifest; without it the chain YAML "
+         "is converted, which can only describe the single chain it holds",
+)
 @click.option("--bench", type=click.Path(exists=True, dir_okay=False), required=False)
 @click.option("--config-in", type=click.Path(exists=True), required=True)
 @click.argument("input", nargs=1)
@@ -100,6 +119,7 @@ def assemble(
     raw_tvs,
     raw_au,
     chain_yml,
+    scan_architecture,
     bench,
     config_in,
     input,
@@ -110,16 +130,30 @@ def assemble(
     with open(chain_yml, encoding="utf8") as f:
         chain_list_raw = yaml.load(f, Loader=yaml.SafeLoader)
 
-    chains = load_chains(chain_list_raw)
-    if len(chains) == 0:
-        ys.log("No chains found.")
-    assert len(chains) == 1, "multiple chains not supported"
-    chain = chains[0]
-    chain_length = chain.get_length_of_uniform_chain()
+    try:
+        # the chain YAML is what this step's own run wrote, so it is the floor:
+        # a manifest that disagrees with it is stale, and assembling against a
+        # stale manifest would produce patterns for a chain that does not exist
+        written = Architecture.from_v1(chain_list_raw)
+        architecture = written
+        if scan_architecture:
+            architecture = Architecture.load(scan_architecture)
+            in_yaml = len(written.chains) and sum(len(chain.cells)
+                                                  for chain in written.chains)
+            in_manifest = sum(len(chain.cells) for chain in architecture.chains)
+            if in_yaml != in_manifest:
+                raise click.ClickException(
+                    f"the chain YAML lists {in_yaml} scan instances and the "
+                    f"architecture {in_manifest}: they are from different runs")
+        layout = PatternLayout(architecture)
+    except ArchError as error:
+        raise click.ClickException(str(error)) from None
+
+    chain_ids = layout.chain_ids
+    chain_length = layout.width
     if chain_length == 0:
         raise click.ClickException(
-            "the scan chain is empty: there is nothing to assemble patterns for"
-        )
+            "the scan chain is empty: there is nothing to assemble patterns for")
 
     d = ys.Design()
 
@@ -154,9 +188,12 @@ def assemble(
     tv_assembly_locations = _resolve(name_by_tv_location, locations, "test vector")
     au_assembly_locations = _resolve(name_by_au_location, locations, "golden output")
 
-    mask = bitarray.bitarray("0" * chain_length, endian="little")
-    for loc in au_assembly_locations:
-        mask[loc] = 1
+    def packed(vector):
+        return bitarray.bitarray(list(layout.packed(vector)), endian="little")
+
+    mask = layout.empty()
+    for chain_id, position in au_assembly_locations:
+        mask[chain_id][position] = 1
 
     tv_width = len(tv_assembly_locations)
     au_width = len(au_assembly_locations)
@@ -176,10 +213,11 @@ def assemble(
                     f"has {tv_width} inputs: the patterns do not belong to this "
                     "netlist"
                 )
-            assembled = bitarray.bitarray("0" * chain_length, endian="little")
-            for value, location in zip(tv, tv_assembly_locations, strict=True):
-                assembled[location] = value
-            write_pattern_bin(tv_out_f, assembled)
+            assembled = layout.empty()
+            for value, (chain_id, position) in zip(tv, tv_assembly_locations,
+                                                   strict=True):
+                assembled[chain_id][position] = value
+            write_pattern_bin(tv_out_f, packed(assembled))
             patterns_written += 1
 
     golden_written = 0
@@ -197,21 +235,23 @@ def assemble(
                     f"has {au_width} outputs: the patterns do not belong to this "
                     "netlist"
                 )
-            assembled = bitarray.bitarray("0" * chain_length, endian="little")
-            for value, location in zip(au, au_assembly_locations, strict=True):
-                assembled[location] = value
-            write_pattern_bin(au_out_f, assembled)
+            assembled = layout.empty()
+            for value, (chain_id, position) in zip(au, au_assembly_locations,
+                                                   strict=True):
+                assembled[chain_id][position] = value
+            write_pattern_bin(au_out_f, packed(assembled))
             golden_written += 1
 
     with open(
         mask_out,
         "wb",
     ) as mask_out_f:
-        write_pattern_bin(mask_out_f, mask)
+        write_pattern_bin(mask_out_f, packed(mask))
 
     contract_inputs = {
         "cut_netlist": input,
         "chain_yml": chain_yml,
+        "scan_architecture": scan_architecture or chain_yml,
         "config": config_in,
         "raw_tvs": raw_tvs,
         "raw_au": raw_au,
@@ -224,7 +264,7 @@ def assemble(
     try:
         contract = build(
             design=config["DESIGN_NAME"],
-            chain_name=chain.name,
+            chain_name="+".join(str(chain_id) for chain_id in chain_ids),
             chain_length=chain_length,
             pattern_count=patterns_written,
             input_width=tv_width,
@@ -233,6 +273,22 @@ def assemble(
             outputs={"tvs": tvs_out, "au": au_out, "mask": mask_out},
         )
         check_counts(contract, patterns=patterns_written, golden=golden_written)
+        plan = architecture.shift_plan()
+        contract["scan_architecture"] = {
+            "type": architecture.architecture,
+            "chains": [
+                {
+                    "id": chain.id,
+                    "length": chain.length,
+                    "padding": plan.by_id()[chain.id].padding,
+                    "scan_in": chain.scan_in,
+                    "scan_out": chain.scan_out,
+                }
+                for chain in architecture.chains
+            ],
+            "packed_order": chain_ids,
+            "shift_cycles": plan.shift_cycles,
+        }
         save(contract_out, contract)
     except ContractError as error:
         raise click.ClickException(str(error)) from None

@@ -10,7 +10,10 @@ from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, ClassVar, List, Literal, Optional, Set, Tuple
 
+import yaml
+
 from .scripts.common.atpg_report import AtpgReportError, check_pattern_count
+from .scripts.common.scan_arch import Architecture, ArchError
 from .scripts.common.atpg_report import parse as parse_atpg_report
 from .scripts.common.patterns import read_patterns_bin, read_patterns_text
 
@@ -110,12 +113,12 @@ dft_pin_vars = [
     Variable(
         "DFT_SCAN_IN_PATTERN",
         str,
-        "Formatting pattern for scan-in signals to be found/created. Can either be the name of a top-level pin for the ENTIRE DESIGN (not necessarily the DFT top module) or an instance pin in the format instance/pin. You may include up to one set of braces {} which will be replaced with the chain number. Currently, only one chain is supported, so there's no good reason to do that.",
+        "Formatting pattern for scan-in signals to be found/created. Can either be the name of a top-level pin for the ENTIRE DESIGN (not necessarily the DFT top module) or an instance pin in the format instance/pin. You may include up to one set of braces {} which will be replaced with the chain number, which is what `DFT_SCAN_CHAINS > 1` needs (for example `scan-in_{}`).",
     ),
     Variable(
         "DFT_SCAN_OUT_PATTERN",
         str,
-        "Formatting pattern for scan-out signals to be found/created. Can either be the name of a top-level pin for the ENTIRE DESIGN (not necessarily the DFT top module) or an instance pin in the format instance/pin. You may include up to one set of braces {} which will be replaced with the chain number. Currently, only one chain is supported, so there's no good reason to do that.",
+        "Formatting pattern for scan-out signals to be found/created. Can either be the name of a top-level pin for the ENTIRE DESIGN (not necessarily the DFT top module) or an instance pin in the format instance/pin. You may include up to one set of braces {} which will be replaced with the chain number, which is what `DFT_SCAN_CHAINS > 1` needs (for example `scan-out_{}`).",
     ),
     Variable(
         "DFT_BSCAN_EXCLUDE_IO",
@@ -200,6 +203,12 @@ DesignFormat(
     "chain_yml",
     "chain.yml",
     "Scan Chains (YAML format)",
+).register()
+
+DesignFormat(
+    "scan_architecture",
+    "scan-architecture.json",
+    "Scan Architecture (schema 2)",
 ).register()
 
 
@@ -700,7 +709,10 @@ class Chain(OpenROADStep):
     id = "Difetto.Chain"
     name = "Create Scan Chain(s)"
 
-    outputs = OpenROADStep.outputs + [DesignFormat.chain_yml]
+    outputs = OpenROADStep.outputs + [
+        DesignFormat.chain_yml,
+        DesignFormat.scan_architecture,
+    ]
 
     config_vars = (
         OpenROADStep.config_vars
@@ -712,7 +724,25 @@ class Chain(OpenROADStep):
                 bool,
                 "Enable scan-chain optimization which will improve total wire length but may take time.",
                 default=True,
-            )
+            ),
+            Variable(
+                "DFT_SCAN_CHAINS",
+                int,
+                "How many scan chains to stitch (`set_dft_config -max_chains`). "
+                "With `no_mix` clock mixing this is a limit per clock-edge group, "
+                "not for the whole design, and it outranks `DFT_SCAN_MAX_LENGTH`. "
+                "What was actually built is recorded in the architecture manifest, "
+                "so a run that produces more chains than this says so instead of "
+                "leaving it for the tester to discover.",
+                default=1,
+            ),
+            Variable(
+                "DFT_SCAN_MAX_LENGTH",
+                Optional[int],
+                "Upper bound on the length of one scan chain "
+                "(`set_dft_config -max_length`). Unset leaves OpenROAD's own "
+                "default. `DFT_SCAN_CHAINS` takes priority over it.",
+            ),
         ]
     )
 
@@ -721,11 +751,49 @@ class Chain(OpenROADStep):
 
     def run(self, state_in, **kwargs):
         views, metrics = super().run(state_in, **kwargs)
-        views[DesignFormat.chain_yml] = Path(
+        chain_path = Path(
             os.path.join(
                 self.step_dir,
                 f"{self.config['DESIGN_NAME']}.{DesignFormat.chain_yml.extension}",
             )
+        )
+        views[DesignFormat.chain_yml] = chain_path
+
+        # The YAML is what OpenROAD writes; the manifest is what everything
+        # downstream reads, because the YAML has no chain positions, no shift
+        # order and no padding. Converting it here keeps the two from being
+        # produced by different runs.
+        with open(chain_path, encoding="utf8") as f:
+            raw = yaml.load(f, Loader=yaml.SafeLoader)
+        try:
+            architecture = Architecture.from_v1(raw)
+        except ArchError as error:
+            raise StepException(
+                f"the stitched chains cannot be described as an architecture: "
+                f"{error}") from None
+        # `-max_chains` is a request: with `no_mix` it bounds chains per
+        # clock-edge group, and it outranks `-max_length`. What came back is
+        # what was built, so a run that stitched more chains than asked for says
+        # so instead of leaving it for the tester to discover.
+        stitched = len(architecture.chains)
+        if stitched > self.config["DFT_SCAN_CHAINS"]:
+            warn(
+                f"stitching produced {stitched} scan chains for "
+                f"DFT_SCAN_CHAINS = {self.config['DFT_SCAN_CHAINS']}: with "
+                "no_mix, -max_chains is a limit per clock-edge group, so the "
+                "design has more clock-edge groups than it has chains")
+        architecture_path = Path(
+            os.path.join(
+                self.step_dir,
+                f"{self.config['DESIGN_NAME']}."
+                f"{DesignFormat.scan_architecture.extension}",
+            )
+        )
+        architecture.save(architecture_path)
+        views[DesignFormat.scan_architecture] = architecture_path
+        metrics["design__dft__scan_chains"] = stitched
+        metrics["design__dft__scan_cells"] = sum(
+            chain.length for chain in architecture.chains
         )
         return views, metrics
 
@@ -911,6 +979,7 @@ class AssemblePatterns(PyosysStep):
         DesignFormat.cut_nl,
         DesignFormat.bench,
         DesignFormat.chain_yml,
+        DesignFormat.scan_architecture,
         DesignFormat.raw_au,
         DesignFormat.raw_tvs,
     ]

@@ -122,6 +122,64 @@ class Protocol:
                 f"is {longest}: the protocol cannot shift a chain it is shorter than")
 
 
+def _v1_clock(chain, default_domain: str, default_edge: str):
+    """The clock domain and edge a chain of the old YAML actually holds.
+
+    The old insts carry ``clk`` and ``edge`` entries, with a leading ``!`` on the
+    name meaning the falling edge. They are per instance, so a chain can hold
+    more than one domain -- which is exactly what ``clock_mixing: no_mix`` says
+    must not happen, and what a multi-chain run has to split rather than discover
+    at the tester. A chain that holds one pair is reported with it; a chain that
+    holds several is refused, naming what it found.
+    """
+
+    def entries(instances):
+        for instance in instances:
+            if isinstance(instance, dict):
+                yield instance.get("clk"), instance.get("edge")
+
+    seen = {}
+    for index, (clk, edge) in enumerate(entries(_v1_instances_raw(chain))):
+        if clk is None and index:
+            # the YAML only writes clk/edge when they change, so the earlier
+            # instance's value carries over
+            continue
+        name = clk or default_domain
+        domain = name.lstrip("!")
+        falling = name.startswith("!") or (edge not in (None, 0, "0"))
+        seen.setdefault((domain, "falling" if falling else "rising"), index)
+
+    if not seen:
+        return default_domain, default_edge
+    if len(seen) > 1:
+        found = ", ".join(f"{domain}/{edge}" for domain, edge in sorted(seen))
+        raise ArchError(
+            f"chain holds more than one clock domain or edge ({found}): with "
+            "clock_mixing: no_mix these have to be split into separate chains, "
+            "which is what a multi-chain run does")
+    (domain, edge), _ = next(iter(seen.items()))
+    return domain, edge
+
+
+def _v1_instances_raw(chain) -> List:
+    """The old YAML's per-instance entries, untouched (so ``clk``/``edge`` survive)."""
+
+    def parts(chain):
+        return chain.get("partitions", ()) if isinstance(chain, dict) else chain.partitions
+
+    def lists(partition):
+        return partition.get("scan_lists", ()) if isinstance(partition, dict) \
+            else partition.scan_lists
+
+    def insts(scan_list):
+        return scan_list.get("insts", ()) if isinstance(scan_list, dict) \
+            else scan_list.insts
+
+    return [instance for partition in parts(chain)
+            for scan_list in lists(partition)
+            for instance in insts(scan_list)]
+
+
 def _v1_instances(chain) -> List[Tuple[str, int]]:
     """``[(instance name, bits)]`` from one chain of the old YAML.
 
@@ -222,12 +280,13 @@ class Architecture:
                 cells.append(Cell(logical_id=name, instance=name,
                                   position=position, bits=bits))
                 position += bits
+            chain_clock, chain_edge = _v1_clock(chain, clock_domain, edge)
             chains.append(Chain(
                 id=chain_index,
-                clock_domain=clock_domain,
+                clock_domain=chain_clock,
                 shift_clock=shift_clock,
                 capture_clock=capture_clock,
-                edge=edge,
+                edge=chain_edge,
                 scan_in=(names[chain_index] if names
                          else (f"scan_in_{chain_index}" if len(raw) > 1 else "scan_in")),
                 scan_out=(f"scan_out_{chain_index}" if len(raw) > 1 else "scan_out"),
@@ -403,6 +462,75 @@ class Architecture:
             "cells": sum(chain.length for chain in self.chains),
             "bank_selected": self.architecture == "bank",
         }
+
+
+class PatternLayout:
+    """Where one pattern's bits go, once there is more than one chain.
+
+    The assembler needs exactly three things from the architecture -- how wide
+    each chain is, which (chain, position) a netlist name belongs to, and how a
+    per-chain vector is packed into one file -- and none of them need bitarray,
+    yosys or the flow. Keeping them here means the packing can be tested on the
+    host, where the flow's own environment is not available, and the assembler
+    keeps only the part that really needs the cut netlist.
+    """
+
+    def __init__(self, architecture: Architecture):
+        architecture.validate()
+        self.architecture = architecture
+        self.chain_ids = [chain.id for chain in architecture.chains]
+        self.lengths = {chain.id: chain.length for chain in architecture.chains}
+        self.width = sum(self.lengths.values())
+        self.locations: Dict[str, Tuple[int, int]] = {}
+        for chain in architecture.chains:
+            for cell in chain.cells:
+                if cell.instance in self.locations:
+                    raise ArchError(
+                        f"{cell.instance!r} is on chain "
+                        f"{self.locations[cell.instance][0]} and on chain "
+                        f"{chain.id}: an instance sits on one chain, so the "
+                        "architecture lists it twice")
+                self.locations[cell.instance] = (chain.id, cell.position)
+                if cell.bits > 1:
+                    for offset in range(cell.bits):
+                        self.locations[f"{cell.instance}[{offset}]"] = (
+                            chain.id, cell.position + offset)
+
+    def empty(self) -> Dict[int, List[int]]:
+        return {chain_id: [0] * self.lengths[chain_id] for chain_id in self.chain_ids}
+
+    def place(self, vector: Dict[int, List[int]], name: str, value: int):
+        """Put one bit where the netlist name says it belongs."""
+
+        if name not in self.locations:
+            raise ArchError(f"{name!r} has no place in the scan architecture")
+        chain_id, position = self.locations[name]
+        vector[chain_id][position] = value
+
+    def packed(self, vector: Dict[int, List[int]]) -> List[int]:
+        """The chains one after another, which is the order the executor reads."""
+
+        out: List[int] = []
+        for chain_id in self.chain_ids:
+            expected = self.lengths[chain_id]
+            if len(vector[chain_id]) != expected:
+                raise ArchError(
+                    f"chain {chain_id} is {expected} bits and the vector is "
+                    f"{len(vector[chain_id])}: they are from different runs")
+            out.extend(vector[chain_id])
+        return out
+
+    def unpacked(self, bits: Sequence[int]) -> Dict[int, List[int]]:
+        """The inverse of :meth:`packed`, which is what a reader has to do."""
+
+        if len(bits) != self.width:
+            raise ArchError(f"a pattern is {self.width} bits, got {len(bits)}")
+        vectors, offset = {}, 0
+        for chain_id in self.chain_ids:
+            length = self.lengths[chain_id]
+            vectors[chain_id] = list(bits[offset:offset + length])
+            offset += length
+        return vectors
 
 
 class ScanExecutor:

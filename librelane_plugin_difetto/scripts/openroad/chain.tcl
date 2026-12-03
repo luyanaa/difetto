@@ -38,11 +38,21 @@ puts $fptr "      - '[[$inst getInst] getName]'"
     }
 }
 
-set_dft_config\
-    -max_chains 1\
-    -scan_enable_name_pattern $::env(DFT_SCAN_ENABLE_PATTERN)\
-    -scan_in_name_pattern $::env(DFT_SCAN_IN_PATTERN)\
-    -scan_out_name_pattern $::env(DFT_SCAN_OUT_PATTERN)
+# `-max_chains` with `no_mix` is a limit per clock-edge group, and it outranks
+# `-max_length`: the numbers below are a request, not a description. What was
+# actually built is written to the YAML (and, from there, to the architecture
+# manifest), which is what everything downstream reads.
+set dft_args [list \
+    -max_chains $::env(DFT_SCAN_CHAINS) \
+    -scan_enable_name_pattern $::env(DFT_SCAN_ENABLE_PATTERN) \
+    -scan_in_name_pattern $::env(DFT_SCAN_IN_PATTERN) \
+    -scan_out_name_pattern $::env(DFT_SCAN_OUT_PATTERN)]
+
+if { [info exists ::env(DFT_SCAN_MAX_LENGTH)] && $::env(DFT_SCAN_MAX_LENGTH) ne "" } {
+    lappend dft_args -max_length $::env(DFT_SCAN_MAX_LENGTH)
+}
+
+set_dft_config {*}$dft_args
 
 puts "%OL_CREATE_REPORT dft.rpt"
 report_dft_config
