@@ -88,6 +88,48 @@ def _resolve(names, locations, what):
     return resolved
 
 
+def port_names(module):
+    """``(test-vector names, golden names)`` for a cutaway module, in file order.
+
+    A cutaway netlist has three kinds of port, and the raw patterns have to agree
+    with all three in this order:
+
+    * ``<inst>.q`` -- the Q output of a cut flop, so its value is an *input* to the
+      cutaway and belongs in the test vector;
+    * ``<inst>.d`` -- the D input of that flop, so what the cutaway has to drive is
+      the golden value, in the ``au``;
+    * everything else -- a real top-level or macro pin. An input is what the tester
+      drives, an output what it observes, and a bus is walked from its MSB because
+      ``nl2bench --msb-first`` wrote the patterns that way.
+
+    Kept out of the click command because an independent test has to ask the same
+    question -- in what order do the raw patterns arrive? -- and it can only get
+    the answer from the code that reads them.
+    """
+
+    name_by_tv_location = []
+    name_by_au_location = []
+    for name in module.ports:
+        wire = module.wires_[name]
+        name_str = name.str()
+        if name_str.endswith(".d"):  # reg output, in au
+            name_by_au_location.append(name_str[1:-2])
+        elif name_str.endswith(".q"):  # reg input, in tv
+            name_by_tv_location.append(name_str[1:-2])
+        else:  # port/boundary scan
+            frm = wire.start_offset + wire.width
+            to = wire.start_offset
+            # if wire.upto: # nl2bench always presumes the msb is first
+            #     frm, to = to, frm
+            for i in range(frm - 1, to - 1, -1):
+                bit_name = name_str[1:] + f"[{i}]"
+                if wire.port_input:
+                    name_by_tv_location.append(bit_name)
+                elif wire.port_output:
+                    name_by_au_location.append(bit_name)
+    return name_by_tv_location, name_by_au_location
+
+
 def _partial(path):
     """A write-then-rename target, so a half-written artifact never looks final.
 
@@ -173,27 +215,7 @@ def assemble(
     d.run_pass("read_verilog", input)
     d.run_pass("hierarchy", "-top", config["DESIGN_NAME"])
 
-    name_by_tv_location = []
-    name_by_au_location = []
-    module = d.top_module()
-    for name in module.ports:
-        wire = module.wires_[name]
-        name_str = name.str()
-        if name_str.endswith(".d"):  # reg output, in au
-            name_by_au_location.append(name_str[1:-2])
-        elif name_str.endswith(".q"):  # reg input, in tv
-            name_by_tv_location.append(name_str[1:-2])
-        else:  # port/boundary scan
-            frm = wire.start_offset + wire.width
-            to = wire.start_offset
-            # if wire.upto: # nl2bench always presumes the msb is first
-            #     frm, to = to, frm
-            for i in range(frm - 1, to - 1, -1):
-                bit_name = name_str[1:] + f"[{i}]"
-                if wire.port_input:
-                    name_by_tv_location.append(bit_name)
-                elif wire.port_output:
-                    name_by_au_location.append(bit_name)
+    name_by_tv_location, name_by_au_location = port_names(d.top_module())
 
     # every name is resolved before a single pattern is written: a name without
     # a position is a flow bug, and it must not leave half an artifact behind
