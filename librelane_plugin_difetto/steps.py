@@ -92,6 +92,14 @@ dft_common_vars = [
         Path,
         "A JSON file with the mapping from non-scannable flip-flops to scannable flip-flops.",
     ),
+    Variable(
+        "DFT_SCAN_EXCLUDE_CLOCKS",
+        Optional[List[str]],
+        "Clock nets whose sequential cells must not be scan-replaced. Cells are "
+        "marked by their CLK connection so the exclusion survives synthesis "
+        "renaming; test-access domains clocked by the tester belong here.",
+        default=None,
+    ),
 ]
 
 dft_pin_vars = [

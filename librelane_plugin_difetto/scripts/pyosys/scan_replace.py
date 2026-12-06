@@ -28,6 +28,19 @@ def scan_replace(output, config_in, input):
     d.run_pass("read_verilog", input)
     d.run_pass("hierarchy", "-top", config["DESIGN_NAME"])
 
+    # Clock domains owned by the test access logic are not part of the
+    # functional scan architecture: their flops are clocked by the tester
+    # (TCK/BIST) and cannot share a chain with the system clock.  Mark those
+    # cells by the clock net they are connected to, because per-wire ``no_scan``
+    # attributes do not survive synthesis renaming and ``splitnets``.
+    for index, clock in enumerate(config.get("DFT_SCAN_EXCLUDE_CLOCKS") or []):
+        d.run_pass("select", "-set", f"exclude_clock{index}",
+                   f"{config['DESIGN_NAME']}/w:{clock}")
+        d.run_pass("select", "-set", f"exclude_cells{index}",
+                   f"@exclude_clock{index}", "%x:+[CLK]", "c:*", "%i")
+        d.run_pass("setattr", "-set", "no_scan", "1",
+                   f"@exclude_cells{index}")
+
     dft_top = config["DFT_TOP_MODULE"] or config["DESIGN_NAME"]
     d.run_pass("select", dft_top, "A:hdlname=_difetto_*bsr")
 
