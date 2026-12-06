@@ -787,7 +787,13 @@ class Chain(OpenROADStep):
         with open(chain_path, encoding="utf8") as f:
             raw = yaml.load(f, Loader=yaml.SafeLoader)
         try:
-            architecture = Architecture.from_v1(raw)
+            # The v1 YAML only carries the chain's clock *domain* ("sys"), not
+            # the net that shifts it.  Take the shift clock from the DFT
+            # configuration: claiming the reserved scan_clk port while the
+            # cells keep sys_clk makes the manifest describe a clock the chain
+            # cannot actually use.
+            architecture = Architecture.from_v1(
+                raw, shift_clock=self.config["DFT_TEST_CLOCK_WIRE"])
         except ArchError as error:
             raise StepException(
                 f"the stitched chains cannot be described as an architecture: "
