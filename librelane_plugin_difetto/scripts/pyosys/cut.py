@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Mohamed Gaber
 import json
+import os
 import click
 
 from ys_common import ys
@@ -16,8 +17,10 @@ def cut(output, config_in, input):
 
     d = ys.Design()
 
-    d.run_pass("plugin", "-i", "difetto")
+    d.run_pass("plugin", "-i", os.environ.get("DIFETTO_PLUGIN", "difetto"))
 
+    for macro in (config.get("MACROS") or {}).values():
+        d.add_blackbox_models(macro["vh"], includes=[], defines=[])
     d.run_pass("read_verilog", input)
     d.run_pass("hierarchy", "-top", config["DESIGN_NAME"])
 

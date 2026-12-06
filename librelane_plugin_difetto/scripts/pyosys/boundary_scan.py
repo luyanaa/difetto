@@ -18,7 +18,7 @@ def boundary_scan(output, config_in, input):
 
     d = ys.Design()
 
-    d.run_pass("plugin", "-i", "difetto")
+    d.run_pass("plugin", "-i", os.environ.get("DIFETTO_PLUGIN", "difetto"))
 
     d.run_pass("read_verilog", input)
     d.run_pass("hierarchy", "-top", config["DESIGN_NAME"])

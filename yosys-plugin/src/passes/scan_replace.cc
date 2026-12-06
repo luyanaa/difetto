@@ -37,6 +37,18 @@ struct ScanReplacePass : public DifettoPass {
 
 		ModWalker mw(module->design, module);
 
+		// ModWalker canonicalizes outputs. Collect attributes from every alias,
+		// not just the wire chosen as the canonical representative.
+		pool<SigBit> no_scan_bits;
+		for (auto wire : module->wires()) {
+			if (wire->get_bool_attribute(ID(no_scan))) {
+				for (auto bit : mw.sigmap(wire)) {
+					if (bit.wire)
+						no_scan_bits.insert(bit);
+				}
+			}
+		}
+
 		for (auto pair : module->cells_) {
 			auto cell = pair.second;
 			auto counterpart = mapping[cell->type];
@@ -56,8 +68,7 @@ struct ScanReplacePass : public DifettoPass {
 			auto output_bits = mw.cell_outputs[cell];
 			bool no_scan_found = false;
 			for (auto bit : output_bits) {
-				auto wire = bit.wire;
-				if (wire->get_bool_attribute(ID(no_scan))) {
+				if (no_scan_bits.count(bit)) {
 					no_scan_found = true;
 					break;
 				}

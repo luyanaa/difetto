@@ -546,6 +546,19 @@ class QuaighSim(Step):
         return {DesignFormat.raw_au: Path(out_path)}, {}
 
 
+DesignFormat(
+    "fault_coverage",
+    "fault-coverage.json",
+    "Independent Stuck-At Fault Coverage (Uncollapsed Fault List)",
+).register()
+
+DesignFormat(
+    "fault_exclusions",
+    "fault-exclusions.json",
+    "Proven-Redundant Faults, for Downstream Fault Lists",
+).register()
+
+
 @Step.factory.register()
 class FaultCoverage(Step):
     """Simulates every stuck-at fault against the ATPG patterns, independently.
@@ -945,19 +958,6 @@ DesignFormat(
     "pattern-contract.json",
     "Test Pattern / Artifact Contract",
 ).register()
-
-DesignFormat(
-    "fault_coverage",
-    "fault-coverage.json",
-    "Independent Stuck-At Fault Coverage (Uncollapsed Fault List)",
-).register()
-
-DesignFormat(
-    "fault_exclusions",
-    "fault-exclusions.json",
-    "Proven-Redundant Faults, for Downstream Fault Lists",
-).register()
-
 
 @Step.factory.register()
 class AssemblePatterns(PyosysStep):

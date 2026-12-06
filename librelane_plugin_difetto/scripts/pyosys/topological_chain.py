@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Mohamed Gaber
 import json
+import os
 import re
 import click
 import yaml
@@ -23,7 +24,7 @@ def scan_replace(output, chain_out, config_in, input):
 
     d = ys.Design()
 
-    d.run_pass("plugin", "-i", "difetto")
+    d.run_pass("plugin", "-i", os.environ.get("DIFETTO_PLUGIN", "difetto"))
 
     d.run_pass("read_verilog", input)
     dft_top = config["DFT_TOP_MODULE"] or config["DESIGN_NAME"]

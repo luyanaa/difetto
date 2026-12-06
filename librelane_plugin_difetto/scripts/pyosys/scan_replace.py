@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Mohamed Gaber
 import json
+import os
+import shlex
 import click
 
 from ys_common import ys
@@ -16,7 +18,12 @@ def scan_replace(output, config_in, input):
 
     d = ys.Design()
 
-    d.run_pass("plugin", "-i", "difetto")
+    d.run_pass("plugin", "-i", os.environ.get("DIFETTO_PLUGIN", "difetto"))
+
+    # ModWalker needs the mapped cells' port directions to identify which
+    # no_scan wires are outputs, rather than treating every pin as a driver.
+    for lib in shlex.split(os.environ["_libs_synth"]):
+        d.run_pass("read_liberty", "-lib", lib)
 
     d.run_pass("read_verilog", input)
     d.run_pass("hierarchy", "-top", config["DESIGN_NAME"])
